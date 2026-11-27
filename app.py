@@ -1,4 +1,5 @@
 import calendar
+import csv
 from copy import deepcopy
 import json
 import tkinter as tk
@@ -32,6 +33,17 @@ from pdf_layouts import (
     generate_layout_document,
     get_layouts,
     get_table_column_widths,
+)
+from validation import is_valid_email, parse_non_negative_float, parse_positive_int
+from numbering_service import NumberingService
+from archive_service import (
+    create_archived_record,
+    has_active_record_with_same_number,
+    restore_archived_record,
+)
+from pricing_service import (
+    calculate_quote_totals as calculate_pricing_totals,
+    get_item_markup as get_pricing_item_markup,
 )
 
 
@@ -225,6 +237,7 @@ class CncQuotesApp:
             self.save_customers()
         self.suppliers = self.store.load_suppliers()
         self.quotes = self.store.load_data()
+        self.archived_quotes = self.store.load_archived_data()
         markup_updated = self._normalize_quote_markups()
         if markup_updated and not self.software_is_expired():
             self.save_data()
@@ -240,18 +253,77 @@ class CncQuotesApp:
         if suppliers_updated and not self.software_is_expired():
             self.store.save_suppliers(self.suppliers)
         self.current_view = "home"
+        startup_warnings = []
         if self.store.data_folder_error:
+            startup_warnings.append(
+                f"{self.store.data_folder_error}\n\nUsing the local data files instead. "
+                "Check the network connection or Settings > Links, then restart."
+            )
+        if self.store.load_errors:
+            startup_warnings.append(
+                "Some data files could not be read. The application is using empty/default "
+                "values for them:\n\n" + "\n".join(self.store.load_errors)
+            )
+        if startup_warnings:
             self.root.after(
                 500,
                 lambda: messagebox.showwarning(
-                    "Data folder unavailable",
-                    f"{self.store.data_folder_error}\n\nUsing the local data files instead. "
-                    "Check the network connection or Settings > Links, then restart.",
+                    "Data loading warning",
+                    "\n\n".join(startup_warnings),
                 ),
             )
 
         self.create_widgets()
         self.refresh_list()
+
+    def export_visible_list(self):
+        if self.current_view not in ("quotes", "orders"):
+            return
+        columns = [
+            column
+            for column in self.tree["displaycolumns"]
+            if column not in self.tree.separator_columns
+        ]
+        if not self.tree.get_children():
+            messagebox.showinfo(
+                "Export CSV",
+                "There are no visible records to export.",
+                parent=self.root,
+            )
+            return
+        filename = filedialog.asksaveasfilename(
+            parent=self.root,
+            title="Export Visible List",
+            defaultextension=".csv",
+            filetypes=(("CSV files", "*.csv"), ("All files", "*.*")),
+            initialfile=f"{self.current_view}.csv",
+        )
+        if not filename:
+            return
+        try:
+            with open(filename, "w", encoding="utf-8-sig", newline="") as output:
+                writer = csv.writer(output)
+                writer.writerow([
+                    self.tree.heading(column, "text")
+                    for column in columns
+                ])
+                for row_id in self.tree.get_children():
+                    writer.writerow([
+                        self.tree.set(row_id, column)
+                        for column in columns
+                    ])
+        except OSError as exc:
+            messagebox.showerror(
+                "Export failed",
+                f"Could not export the visible list:\n{exc}",
+                parent=self.root,
+            )
+            return
+        messagebox.showinfo(
+            "Export complete",
+            f"Visible list exported to:\n{filename}",
+            parent=self.root,
+        )
 
     def save_data(self):
         self.store.save_data(self.quotes)
@@ -285,11 +357,7 @@ class CncQuotesApp:
 
     @staticmethod
     def get_item_markup(item, legacy_markup=0.0):
-        try:
-            markup = float(item.get("markup", legacy_markup) or 0.0)
-        except (TypeError, ValueError):
-            return 0.0
-        return markup if math.isfinite(markup) and markup >= 0 else 0.0
+        return get_pricing_item_markup(item, legacy_markup)
 
     def save_settings(self):
         self.store.save_settings(self.settings)
@@ -408,22 +476,12 @@ class CncQuotesApp:
         return changed
 
     def calculate_quote_totals(self, items, discount_pct, legacy_markup=0.0):
-        subtotal = 0.0
-        for item in items:
-            quantity = int(item.get("quantity", 1) or 1)
-            item_cost = float(item.get("material_cost", 0) or 0)
-            for op in item.get("operations", []):
-                item_cost += float(op.get("cost", 0))
-            markup = self.get_item_markup(item, legacy_markup)
-            subtotal += item_cost * quantity * (1 + markup / 100.0)
-
-        discount_amt = subtotal * (discount_pct / 100.0)
-        net_total = subtotal - discount_amt
-        vat_rate = self.settings.get("VAT_Rate", 20.0)
-        vat_amt = net_total * (vat_rate / 100.0)
-        gross_total = net_total + vat_amt
-
-        return subtotal, discount_amt, net_total, vat_amt, gross_total
+        return calculate_pricing_totals(
+            items,
+            discount_pct,
+            self.settings.get("VAT_Rate", 20.0),
+            legacy_markup,
+        )
 
     def open_required_date_calendar(self, parent, initial_date, on_select):
         popup = tk.Toplevel(parent)
@@ -787,6 +845,14 @@ class CncQuotesApp:
             width=29,
             state=tk.DISABLED,
         )
+        self.send_to_schedule_button.pack(side=tk.LEFT, padx=5, pady=8)
+        self.export_list_button = tk.Button(
+            self.action_frame,
+            text="Export CSV",
+            command=self.export_visible_list,
+            width=12,
+        )
+        self.export_list_button.pack(side=tk.LEFT, padx=5, pady=8)
         self.search_var = tk.StringVar()
         self.search_frame = tk.Frame(self.action_frame, bg="#F1F5F9")
         tk.Label(
@@ -808,6 +874,32 @@ class CncQuotesApp:
             command=self.clear_search,
         )
         self.clear_search_button.pack(side=tk.LEFT, padx=4)
+        self.status_filter_var = tk.StringVar(value="All statuses")
+        self.status_filter = ttk.Combobox(
+            self.search_frame,
+            textvariable=self.status_filter_var,
+            values=("All statuses", "Pending", "Completed", "Invoiced"),
+            state="readonly",
+            width=14,
+        )
+        self.status_filter.pack(side=tk.LEFT, padx=4)
+        self.status_filter.bind(
+            "<<ComboboxSelected>>",
+            lambda event: self.refresh_list(),
+        )
+        self.date_filter_var = tk.StringVar(value="All dates")
+        self.date_filter = ttk.Combobox(
+            self.search_frame,
+            textvariable=self.date_filter_var,
+            values=("All dates", "Overdue", "Next 7 days", "Next 30 days"),
+            state="readonly",
+            width=14,
+        )
+        self.date_filter.pack(side=tk.LEFT, padx=4)
+        self.date_filter.bind(
+            "<<ComboboxSelected>>",
+            lambda event: self.refresh_list(),
+        )
         self.search_entry.bind("<Return>", lambda event: self.search_records())
 
         self.view_label = tk.Label(self.root, text="Latest Orders", font=("Arial", 16, "bold"))
@@ -827,6 +919,8 @@ class CncQuotesApp:
         tree_frame = tk.Frame(self.root)
         tree_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
         self.tree = GridTreeview(tree_frame, columns=columns, show="tree headings")
+        self.sort_column = None
+        self.sort_reverse = False
         tree_y_scroll = ttk.Scrollbar(tree_frame, orient=tk.VERTICAL, command=self.tree.yview)
         self.tree.configure(yscrollcommand=tree_y_scroll.set)
         tree_y_scroll.pack(side=tk.RIGHT, fill=tk.Y)
@@ -834,18 +928,25 @@ class CncQuotesApp:
         self.tree.bind("<Configure>", lambda event: self.schedule_autosize_columns(), add="+")
         self.tree.heading("#0", text="Line")
         self.tree.column("#0", width=55, anchor=tk.CENTER, stretch=False)
-        self.tree.heading("number", text="No.")
-        self.tree.heading("customer", text="Customer")
-        self.tree.heading("customer_po", text="Customer PO Number")
-        self.tree.heading("name", text="Quote Description")
-        self.tree.heading("required_date", text="Date Required")
-        self.tree.heading(
-            "gross_total",
-            text=f"Gross Total ({get_currency_symbol(self.settings)})",
-        )
-        self.tree.heading("author", text="Author")
-        self.tree.heading("order_status", text="Status")
-        self.tree.heading("job_card", text="Job Card")
+        headings = {
+            "number": "No.",
+            "customer": "Customer",
+            "customer_po": "Customer PO Number",
+            "name": "Quote Description",
+            "required_date": "Date Required",
+            "gross_total": f"Gross Total ({get_currency_symbol(self.settings)})",
+            "author": "Author",
+            "order_status": "Status",
+            "job_card": "Job Card",
+        }
+        for column, heading in headings.items():
+            self.tree.heading(
+                column,
+                text=heading,
+                command=lambda selected_column=column: self.sort_main_list(
+                    selected_column
+                ),
+            )
 
         self.tree.column("number", width=50, anchor=tk.CENTER)
         self.tree.column("customer", width=200)
@@ -1051,6 +1152,46 @@ class CncQuotesApp:
                 )
         self.tree.configure(displaycolumns=display_columns)
 
+        selected_status = self.status_filter_var.get()
+        if self.current_view == "orders" and selected_status != "All statuses":
+            visible_quotes = [
+                q
+                for q in visible_quotes
+                if (
+                    "Pending"
+                    if q.get("order_status") == "Generated"
+                    else q.get("order_status", "Pending")
+                ) == selected_status
+            ]
+        selected_date_filter = self.date_filter_var.get()
+        if self.current_view == "orders" and selected_date_filter != "All dates":
+            today = date.today()
+            maximum_date = {
+                "Overdue": today - timedelta(days=1),
+                "Next 7 days": today + timedelta(days=7),
+                "Next 30 days": today + timedelta(days=30),
+            }[selected_date_filter]
+
+            def matches_date_filter(record):
+                required_date = str(record.get("required_date", "")).strip()
+                parsed_date = None
+                for date_format in ("%Y-%m-%d", "%d.%m.%Y", "%Y/%m/%d"):
+                    try:
+                        parsed_date = datetime.strptime(
+                            required_date,
+                            date_format,
+                        ).date()
+                        break
+                    except ValueError:
+                        continue
+                if parsed_date is None:
+                    return False
+                if selected_date_filter == "Overdue":
+                    return parsed_date <= maximum_date
+                return today <= parsed_date <= maximum_date
+
+            visible_quotes = [q for q in visible_quotes if matches_date_filter(q)]
+
         search_text = self.search_var.get().strip().casefold()
         if self.current_view in ("orders", "quotes") and search_text:
             def matches_search(record):
@@ -1078,6 +1219,50 @@ class CncQuotesApp:
                 return any(search_text in str(value).casefold() for value in fields)
 
             visible_quotes = [q for q in visible_quotes if matches_search(q)]
+
+        if self.sort_column:
+            def sort_key(record):
+                customer = record.get("customer", {})
+                customer_name = (
+                    customer.get("name", "")
+                    if isinstance(customer, dict)
+                    else customer
+                )
+                if self.sort_column == "number":
+                    try:
+                        return int(record.get("number", 0))
+                    except (TypeError, ValueError):
+                        return 0
+                if self.sort_column == "customer":
+                    return str(customer_name).casefold()
+                if self.sort_column == "required_date":
+                    return str(record.get("required_date", ""))
+                if self.sort_column == "gross_total":
+                    items = record.get("items", [])
+                    if not items and "operations" in record:
+                        items = [{"operations": record["operations"]}]
+                    try:
+                        _, _, _, _, total = self.calculate_quote_totals(
+                            items,
+                            float(record.get("discount", 0.0)),
+                            float(record.get("markup", 0.0) or 0.0),
+                        )
+                        return total
+                    except (TypeError, ValueError):
+                        return 0.0
+                if self.sort_column == "order_status":
+                    return str(record.get("order_status", "")).casefold()
+                if self.sort_column == "job_card":
+                    return str(record.get("job_card_generated", "")).casefold()
+                if self.sort_column == "customer_po":
+                    return str(record.get("customer_po_number", "")).casefold()
+                return str(record.get(self.sort_column, "")).casefold()
+
+            visible_quotes = sorted(
+                visible_quotes,
+                key=sort_key,
+                reverse=self.sort_reverse,
+            )
 
         for line_number, q in enumerate(visible_quotes, start=1):
             discount_pct = float(q.get("discount", 0.0))
@@ -1138,6 +1323,14 @@ class CncQuotesApp:
 
         self.schedule_autosize_columns()
 
+    def sort_main_list(self, column):
+        if self.sort_column == column:
+            self.sort_reverse = not self.sort_reverse
+        else:
+            self.sort_column = column
+            self.sort_reverse = False
+        self.refresh_list()
+
         is_orders = self.current_view in ("orders", "home")
         self.edit_button.config(text="Edit Order" if is_orders else "Edit Quote")
         self.delete_button.config(text="Delete Order" if is_orders else "Delete Quote")
@@ -1160,6 +1353,16 @@ class CncQuotesApp:
                 self.action_frame.pack(side=tk.TOP, fill=tk.X, before=self.view_label)
         else:
             self.search_frame.pack_forget()
+        if self.current_view == "orders":
+            self.status_filter.pack(side=tk.LEFT, padx=4)
+            self.date_filter.pack(side=tk.LEFT, padx=4)
+        else:
+            self.status_filter.pack_forget()
+            self.date_filter.pack_forget()
+        if self.current_view in ("quotes", "orders"):
+            self.export_list_button.pack(side=tk.LEFT, padx=5, pady=8)
+        else:
+            self.export_list_button.pack_forget()
             self.action_frame.pack_forget()
         if self.current_view != "quotes":
             self.copy_quote_button.pack_forget()
@@ -1373,6 +1576,8 @@ class CncQuotesApp:
 
     def clear_search(self):
         self.search_var.set("")
+        self.status_filter_var.set("All statuses")
+        self.date_filter_var.set("All dates")
         self.refresh_list()
 
     def open_customer_database(self):
@@ -2056,6 +2261,244 @@ class CncQuotesApp:
         refresh_suppliers()
         return window
 
+    def open_archive_window(self, parent):
+        window = tk.Toplevel(parent)
+        window.title("Document Archive")
+        window.geometry("760x420")
+        window.transient(parent)
+        window.grab_set()
+
+        columns = ("number", "type", "name", "deleted_at", "deleted_by")
+        archive_tree = ttk.Treeview(window, columns=columns, show="headings")
+        headings = {
+            "number": "Number",
+            "type": "Type",
+            "name": "Description",
+            "deleted_at": "Deleted At",
+            "deleted_by": "Deleted By",
+        }
+        widths = {
+            "number": 90,
+            "type": 90,
+            "name": 260,
+            "deleted_at": 150,
+            "deleted_by": 120,
+        }
+        for column in columns:
+            archive_tree.heading(column, text=headings[column])
+            archive_tree.column(column, width=widths[column], anchor=tk.W)
+        archive_tree.pack(fill=tk.BOTH, expand=True, padx=12, pady=(12, 6))
+
+        def refresh_archive():
+            for row_id in archive_tree.get_children():
+                archive_tree.delete(row_id)
+            for index, record in enumerate(self.archived_quotes):
+                record_type = "Order" if record.get("status") == "order" else "Quote"
+                archive_tree.insert(
+                    "",
+                    tk.END,
+                    iid=str(index),
+                    values=(
+                        record.get("number", ""),
+                        record_type,
+                        record.get("name", ""),
+                        record.get("deleted_at", ""),
+                        record.get("deleted_by", ""),
+                    ),
+                )
+
+        def restore_selected():
+            if self.show_changes_blocked(window):
+                return
+            selected = archive_tree.focus()
+            if not selected:
+                messagebox.showinfo(
+                    "Information",
+                    "Select a document to restore.",
+                    parent=window,
+                )
+                return
+            archive_index = int(selected)
+            if archive_index < 0 or archive_index >= len(self.archived_quotes):
+                return
+
+            archived_record = self.archived_quotes[archive_index]
+            record_number = archived_record.get("number")
+            record_status = archived_record.get("status", "quote")
+            if has_active_record_with_same_number(archived_record, self.quotes):
+                messagebox.showerror(
+                    "Restore failed",
+                    f"A {record_status} with number {record_number} already exists.",
+                    parent=window,
+                )
+                return
+            if not messagebox.askyesno(
+                "Restore document",
+                f"Restore {record_status} {record_number}?",
+                parent=window,
+            ):
+                return
+
+            restored_record = restore_archived_record(archived_record)
+            previous_quotes = list(self.quotes)
+            previous_archived_quotes = list(self.archived_quotes)
+            updated_quotes = [*previous_quotes, restored_record]
+            updated_archived_quotes = [
+                record
+                for index, record in enumerate(previous_archived_quotes)
+                if index != archive_index
+            ]
+            try:
+                self.store.save_data(updated_quotes)
+                self.store.save_archived_data(updated_archived_quotes)
+            except OSError as exc:
+                try:
+                    self.store.save_data(previous_quotes)
+                except OSError:
+                    pass
+                messagebox.showerror(
+                    "Restore failed",
+                    f"Could not restore the document:\n{exc}",
+                    parent=window,
+                )
+                return
+
+            self.quotes = updated_quotes
+            self.archived_quotes = updated_archived_quotes
+            try:
+                self.store.append_audit_event(
+                    {
+                        "action": "restore",
+                        "document_number": restored_record.get("number"),
+                        "document_type": restored_record.get("status", "quote"),
+                        "user": self.current_user,
+                        "timestamp": datetime.now().isoformat(timespec="seconds"),
+                    }
+                )
+            except OSError as exc:
+                messagebox.showwarning(
+                    "Audit log warning",
+                    f"The document was restored, but the audit event could not be saved:\n{exc}",
+                    parent=window,
+                )
+            self.refresh_list()
+            refresh_archive()
+            messagebox.showinfo(
+                "Success",
+                f"{record_status.title()} {record_number} restored successfully.",
+                parent=window,
+            )
+
+        buttons = tk.Frame(window)
+        buttons.pack(fill=tk.X, padx=12, pady=(0, 12))
+        tk.Button(
+            buttons,
+            text="Restore Selected",
+            command=restore_selected,
+            bg="#2563EB",
+            fg="white",
+        ).pack(side=tk.LEFT, padx=(0, 8))
+        tk.Button(buttons, text="Close", command=window.destroy).pack(side=tk.RIGHT)
+        refresh_archive()
+
+    def open_audit_log_window(self, parent):
+        window = tk.Toplevel(parent)
+        window.title("Audit Log")
+        window.geometry("760x420")
+        window.transient(parent)
+        window.grab_set()
+
+        columns = ("timestamp", "action", "type", "number", "user")
+        audit_tree = ttk.Treeview(window, columns=columns, show="headings")
+        headings = {
+            "timestamp": "Date and Time",
+            "action": "Action",
+            "type": "Document Type",
+            "number": "Number",
+            "user": "User",
+        }
+        widths = {
+            "timestamp": 180,
+            "action": 100,
+            "type": 130,
+            "number": 100,
+            "user": 180,
+        }
+        for column in columns:
+            audit_tree.heading(column, text=headings[column])
+            audit_tree.column(column, width=widths[column], anchor=tk.W)
+        audit_tree.pack(fill=tk.BOTH, expand=True, padx=12, pady=(12, 6))
+
+        audit_events = list(reversed(self.store.load_audit_log()))
+        for event in audit_events:
+            audit_tree.insert(
+                "",
+                tk.END,
+                values=(
+                    event.get("timestamp", ""),
+                    event.get("action", ""),
+                    event.get("document_type", ""),
+                    event.get("document_number", ""),
+                    event.get("user", ""),
+                ),
+            )
+
+        buttons = tk.Frame(window)
+        buttons.pack(fill=tk.X, padx=12, pady=(0, 12))
+
+        def export_audit_log():
+            if not audit_events:
+                messagebox.showinfo(
+                    "Audit Log",
+                    "There are no audit events to export.",
+                    parent=window,
+                )
+                return
+            filename = filedialog.asksaveasfilename(
+                parent=window,
+                title="Export Audit Log",
+                defaultextension=".csv",
+                filetypes=(("CSV files", "*.csv"), ("All files", "*.*")),
+                initialfile="audit_log.csv",
+            )
+            if not filename:
+                return
+            try:
+                with open(filename, "w", encoding="utf-8-sig", newline="") as output:
+                    writer = csv.DictWriter(
+                        output,
+                        fieldnames=(
+                            "timestamp",
+                            "action",
+                            "document_type",
+                            "document_number",
+                            "user",
+                        ),
+                    )
+                    writer.writeheader()
+                    writer.writerows(audit_events)
+            except OSError as exc:
+                messagebox.showerror(
+                    "Export failed",
+                    f"Could not export the audit log:\n{exc}",
+                    parent=window,
+                )
+                return
+            messagebox.showinfo(
+                "Export complete",
+                f"Audit log exported to:\n{filename}",
+                parent=window,
+            )
+
+        tk.Button(
+            buttons,
+            text="Export CSV",
+            command=export_audit_log,
+        ).pack(side=tk.LEFT)
+        tk.Button(buttons, text="Close", command=window.destroy).pack(
+            side=tk.RIGHT,
+        )
+
     def open_settings_window(self):
         win = tk.Toplevel(self.root)
         win.title("Settings")
@@ -2306,11 +2749,15 @@ class CncQuotesApp:
         )
         tools_frame.grid(row=1, column=0, padx=20, pady=10, sticky="ew")
         tools_frame.columnconfigure(0, weight=1)
-        for row, (label, command) in enumerate(
+        tools_frame.columnconfigure(1, weight=1)
+        for index, (label, command) in enumerate(
             (
                 ("Links", lambda: self.open_links_settings_window(win)),
                 ("Rates", lambda: self.open_rates_settings_window(win)),
                 ("Finance", lambda: self.open_finance_settings_window(win)),
+                ("Stats", lambda: self.open_order_stats(parent=win)),
+                ("Archive", lambda: self.open_archive_window(win)),
+                ("Audit Log", lambda: self.open_audit_log_window(win)),
                 ("Company Details", lambda: self.open_company_details_window(win)),
                 ("Excel Templates", lambda: self.open_excel_templates_window(win)),
             )
@@ -2326,7 +2773,7 @@ class CncQuotesApp:
                 cursor="hand2",
                 font=("Arial", 9),
             )
-            button.grid(row=row, column=0, padx=4, pady=4, sticky="ew")
+            button.grid(row=index // 2, column=index % 2, padx=4, pady=4, sticky="ew")
 
         def save_settings():
             if self.show_changes_blocked(win):
@@ -4344,7 +4791,7 @@ class CncQuotesApp:
     def open_links_settings_window(self, parent):
         win = tk.Toplevel(parent)
         win.title("Links")
-        win.geometry("720x460")
+        win.geometry("720x510")
         win.transient(parent)
         win.grab_set()
 
@@ -4430,7 +4877,35 @@ class CncQuotesApp:
             ),
             fg="#475569",
         ).grid(row=7, column=1, sticky="w", padx=5)
-        self.bind_enter_to_next(logo_entry, pdf_directory_entry, *folder_entries)
+        schedule_database = tk.StringVar(
+            value=self.settings.get("Schedule_Database_Path", "")
+        )
+        tk.Label(win, text="Schedule Database (.json):").grid(
+            row=8, column=0, padx=12, pady=8, sticky="e"
+        )
+        schedule_entry = tk.Entry(win, textvariable=schedule_database, width=48)
+        schedule_entry.grid(row=8, column=1, padx=5, pady=8, sticky="ew")
+
+        def browse_schedule_database():
+            selected_path = filedialog.askopenfilename(
+                parent=win,
+                title="Select the Schedule database JSON file (not config.json)",
+                filetypes=[("JSON files", "*.json")],
+            )
+            if selected_path:
+                schedule_database.set(selected_path)
+
+        tk.Button(win, text="Browse...", command=browse_schedule_database).grid(
+            row=8, column=2, padx=5, pady=8
+        )
+        tk.Label(
+            win,
+            text="Select the Schedule database, not config.json. Empty = automatic search.",
+            fg="#475569",
+        ).grid(row=9, column=1, sticky="w", padx=5)
+        self.bind_enter_to_next(
+            logo_entry, pdf_directory_entry, *folder_entries, schedule_entry
+        )
         win.columnconfigure(1, weight=1)
 
         def save_links():
@@ -4454,6 +4929,21 @@ class CncQuotesApp:
                 )
                 return
 
+            selected_schedule_database = schedule_database.get().strip()
+            if selected_schedule_database:
+                selected_schedule_database = os.path.abspath(selected_schedule_database)
+                if (
+                    not os.path.isfile(selected_schedule_database)
+                    or os.path.splitext(selected_schedule_database)[1].lower() != ".json"
+                    or os.path.basename(selected_schedule_database).lower() == "config.json"
+                ):
+                    messagebox.showerror(
+                        "Invalid Schedule database",
+                        "Select an existing Schedule database JSON file, not config.json.",
+                        parent=win,
+                    )
+                    return
+
             selected_folders = {}
             for key, label, _ in folder_fields:
                 folder = folder_vars[key].get().strip()
@@ -4469,7 +4959,9 @@ class CncQuotesApp:
             self.settings["Logo_Path"] = selected_logo
             self.settings["Pdf_Output_Directory"] = selected_directory
             previous_folders = {key: self.settings.get(key) for key in selected_folders}
+            previous_schedule_database = self.settings.get("Schedule_Database_Path")
             self.settings.update(selected_folders)
+            self.settings["Schedule_Database_Path"] = selected_schedule_database
             try:
                 self.save_settings()
             except OSError as exc:
@@ -4478,6 +4970,10 @@ class CncQuotesApp:
                         self.settings.pop(key, None)
                     else:
                         self.settings[key] = value
+                if previous_schedule_database is None:
+                    self.settings.pop("Schedule_Database_Path", None)
+                else:
+                    self.settings["Schedule_Database_Path"] = previous_schedule_database
                 messagebox.showerror("Save failed", f"Could not save links:\n{exc}", parent=win)
                 return
             self.refresh_app_logo()
@@ -4488,6 +4984,9 @@ class CncQuotesApp:
                 copied = []
                 for name in (
                     "quotes_data.json",
+                    "quotes_archive.json",
+                    "audit_log.json",
+                    "wyceny.sqlite3",
                     "customers_data.json",
                     "suppliers_data.json",
                     "users_data.json",
@@ -4514,7 +5013,7 @@ class CncQuotesApp:
             win.destroy()
 
         tk.Button(win, text="Save", command=save_links, bg="#2196F3", fg="white").grid(
-            row=8, column=0, columnspan=3, pady=18
+            row=10, column=0, columnspan=3, pady=18
         )
 
     def open_rates_settings_window(self, parent):
@@ -4537,7 +5036,9 @@ class CncQuotesApp:
             "Delivery_Notes_Folder",
             "Acknowledgments_Folder",
             "Data_Folder",
+            "Schedule_Database_Path",
             "Last_Quote_No",
+            "Last_Order_No",
             "Company_Name",
             "Company_Address",
             "Company_Postcode",
@@ -4923,7 +5424,9 @@ class CncQuotesApp:
             "Delivery_Notes_Folder",
             "Acknowledgments_Folder",
             "Data_Folder",
+            "Schedule_Database_Path",
             "Last_Quote_No",
+            "Last_Order_No",
             "Company_Name",
             "Company_Address",
             "Company_Postcode",
@@ -5143,9 +5646,11 @@ class CncQuotesApp:
 
             rate_str = ent_op_rate.get().strip().replace(",", ".")
             try:
-                rate = float(rate_str) if rate_str else float(self.settings.get(op_type, 0.0) or 0.0)
-                if not math.isfinite(rate) or rate < 0:
-                    raise ValueError
+                rate = (
+                    parse_non_negative_float(rate_str)
+                    if rate_str
+                    else parse_non_negative_float(self.settings.get(op_type, 0.0))
+                )
             except ValueError:
                 messagebox.showwarning("Error", "Rate must be a non-negative number!", parent=win)
                 return
@@ -5201,9 +5706,7 @@ class CncQuotesApp:
                 return
 
             try:
-                material_cost = float(ent_material_cost.get().strip().replace(",", ".") or 0)
-                if material_cost < 0:
-                    raise ValueError
+                material_cost = parse_non_negative_float(ent_material_cost.get())
             except ValueError:
                 messagebox.showwarning(
                     "Error",
@@ -5213,9 +5716,7 @@ class CncQuotesApp:
                 return
 
             try:
-                markup = float(ent_markup.get().strip().replace(",", ".") or 0)
-                if not math.isfinite(markup) or markup < 0:
-                    raise ValueError
+                markup = parse_non_negative_float(ent_markup.get())
             except ValueError:
                 messagebox.showwarning(
                     "Error",
@@ -5224,11 +5725,8 @@ class CncQuotesApp:
                 )
                 return
 
-            quantity_text = ent_quantity.get().strip()
             try:
-                quantity = int(quantity_text)
-                if quantity < 1:
-                    raise ValueError
+                quantity = parse_positive_int(ent_quantity.get())
             except ValueError:
                 messagebox.showwarning(
                     "Invalid quantity",
@@ -6583,66 +7081,39 @@ class CncQuotesApp:
         return True
 
     def next_quote_number(self):
-        starting_number = int(self.settings.get("Starting_Quote_No", 1))
-        quote_numbers = [
-            int(quote["number"])
-            for quote in self.quotes
-            if quote.get("status", "quote") != "order"
-        ]
-        # Orders keep the number of the quote they came from so it is never issued again.
-        for record in self.quotes:
-            try:
-                quote_numbers.append(int(record["quote_number"]))
-            except (KeyError, TypeError, ValueError):
-                continue
-        try:
-            quote_numbers.append(int(self.settings.get("Last_Quote_No", 0)))
-        except (TypeError, ValueError):
-            pass
-        if not quote_numbers:
-            return starting_number
-        highest_number = max(quote_numbers)
-        return max(starting_number, highest_number + 1)
+        return NumberingService(
+            self.settings,
+            self.quotes,
+            self.save_settings,
+        ).next_quote_number()
 
     def remember_quote_number(self, number):
-        """Persist the highest quote number ever issued so numbers are never reused."""
-        try:
-            number = int(number)
-            if number <= int(self.settings.get("Last_Quote_No", 0) or 0):
-                return
-        except (TypeError, ValueError):
-            return
-        self.settings["Last_Quote_No"] = number
-        try:
-            self.save_settings()
-        except OSError:
-            pass
+        NumberingService(
+            self.settings,
+            self.quotes,
+            self.save_settings,
+        ).remember_quote_number(number)
 
     def next_order_number(self):
-        starting_number = int(self.settings.get("Starting_Order_No", 1))
-        order_numbers = [
-            int(order["number"])
-            for order in self.quotes
-            if order.get("status") == "order"
-        ]
-        if not order_numbers:
-            return starting_number
-        return max(starting_number, max(order_numbers) + 1)
+        return NumberingService(
+            self.settings,
+            self.quotes,
+            self.save_settings,
+        ).next_order_number()
+
+    def remember_order_number(self, number):
+        NumberingService(
+            self.settings,
+            self.quotes,
+            self.save_settings,
+        ).remember_order_number(number)
 
     def next_delivery_note_number(self):
-        starting_number = int(self.settings.get("Starting_Delivery_Note_No", 1))
-        existing_numbers = []
-        for order in self.quotes:
-            if order.get("status") == "order":
-                note_number = order.get("delivery_note_number")
-                if note_number is not None:
-                    try:
-                        existing_numbers.append(int(note_number))
-                    except (TypeError, ValueError):
-                        continue
-        if not existing_numbers:
-            return starting_number
-        return max(starting_number, max(existing_numbers) + 1)
+        return NumberingService(
+            self.settings,
+            self.quotes,
+            self.save_settings,
+        ).next_delivery_note_number()
 
     def copy_selected_quote(self):
         if self.show_changes_blocked():
@@ -6735,8 +7206,40 @@ class CncQuotesApp:
             quote_data = self.get_selected_quote()
             if not quote_data:
                 return
-            self.quotes = [q for q in self.quotes if q is not quote_data]
-            self.save_data()
+            archived_quote = create_archived_record(quote_data, self.current_user)
+            previous_archived_quotes = list(self.archived_quotes)
+            updated_archived_quotes = [*previous_archived_quotes, archived_quote]
+            updated_quotes = [q for q in self.quotes if q is not quote_data]
+            try:
+                self.store.save_archived_data(updated_archived_quotes)
+                self.store.save_data(updated_quotes)
+            except OSError as exc:
+                try:
+                    self.store.save_archived_data(previous_archived_quotes)
+                except OSError:
+                    pass
+                messagebox.showerror(
+                    "Delete failed",
+                    f"The document was not deleted because it could not be archived:\n{exc}",
+                )
+                return
+            self.archived_quotes = updated_archived_quotes
+            self.quotes = updated_quotes
+            try:
+                self.store.append_audit_event(
+                    {
+                        "action": "delete",
+                        "document_number": archived_quote.get("number"),
+                        "document_type": archived_quote.get("status", "quote"),
+                        "user": self.current_user,
+                        "timestamp": archived_quote["deleted_at"],
+                    }
+                )
+            except OSError as exc:
+                messagebox.showwarning(
+                    "Audit log warning",
+                    f"The document was deleted, but the audit event could not be saved:\n{exc}",
+                )
             self.refresh_list()
 
     def generate_pdf(self, quote_data=None, parent=None):
@@ -6895,6 +7398,21 @@ class CncQuotesApp:
             )
 
     def _schedule_database_path(self):
+        configured_path = str(self.settings.get("Schedule_Database_Path", "") or "").strip()
+        if configured_path:
+            database_path = os.path.abspath(configured_path)
+            if os.path.basename(database_path).lower() == "config.json":
+                raise ValueError(
+                    "The selected file is Schedule's config.json, not its database. "
+                    "Choose the database JSON file in Settings > Links."
+                )
+            if not os.path.isfile(database_path):
+                raise FileNotFoundError(
+                    f"Schedule database not found: {database_path}. "
+                    "Choose the correct file in Settings > Links."
+                )
+            return database_path
+
         app_dir = self.store.base_dir
         candidates = (
             os.path.join(app_dir, "..", "Schedule", "Schedule", "config.json"),
@@ -6911,7 +7429,10 @@ class CncQuotesApp:
             return os.path.abspath(
                 os.path.join(os.path.dirname(config_path), "cnc_schedule_db.json")
             )
-        raise FileNotFoundError("Could not locate Schedule's config.json.")
+        raise FileNotFoundError(
+            "Could not locate Schedule's config.json. "
+            "Choose the Schedule database JSON file in Settings > Links."
+        )
 
     def _write_schedule_database(self, database_path, data):
         directory = os.path.dirname(database_path)
@@ -7079,6 +7600,15 @@ class CncQuotesApp:
 
         order_number = self.next_order_number()
         original_quote = deepcopy(quote_data)
+        try:
+            self.remember_order_number(order_number)
+        except OSError as exc:
+            messagebox.showerror(
+                "Save failed",
+                f"Could not persist the next order number:\n{exc}",
+            )
+            return
+        self.remember_quote_number(quote_data["number"])
         quote_data["quote_number"] = quote_data["number"]
         quote_data["status"] = "order"
         quote_data["number"] = order_number
@@ -7745,7 +8275,7 @@ class CncQuotesApp:
             email = contact.get("email", "")
 
         email = email.strip()
-        if email and ("@" not in email or any(char.isspace() for char in email)):
+        if not is_valid_email(email):
             messagebox.showerror(
                 "Error",
                 "Enter a valid customer email address.",
