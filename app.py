@@ -1,5 +1,6 @@
 import calendar
 from copy import deepcopy
+import json
 import tkinter as tk
 from tkinter import font as tkfont, ttk, messagebox, filedialog, colorchooser, simpledialog
 from datetime import date, datetime, timedelta
@@ -10,7 +11,14 @@ import shutil
 import tempfile
 import time
 
-from data_store import DataStore, clean_address, make_password_record, verify_password
+from data_store import (
+    DataStore,
+    clean_address,
+    format_currency,
+    get_currency_symbol,
+    make_password_record,
+    verify_password,
+)
 from email_service import EmailService
 from pdf_service import PdfService
 from pdf_layouts import (
@@ -20,6 +28,7 @@ from pdf_layouts import (
     PAGE_HEIGHT,
     PAGE_WIDTH,
     TABLE_COLUMN_CATALOG,
+    generate_financial_report_pdf,
     generate_layout_document,
     get_layouts,
     get_table_column_widths,
@@ -771,6 +780,13 @@ class CncQuotesApp:
             width=17,
         )
         self.convert_to_quote_button.pack(side=tk.LEFT, padx=5, pady=8)
+        self.send_to_schedule_button = tk.Button(
+            self.action_frame,
+            text="Send to Machine Shop Schedule",
+            command=self.send_selected_order_to_schedule,
+            width=29,
+            state=tk.DISABLED,
+        )
         self.search_var = tk.StringVar()
         self.search_frame = tk.Frame(self.action_frame, bg="#F1F5F9")
         tk.Label(
@@ -823,7 +839,10 @@ class CncQuotesApp:
         self.tree.heading("customer_po", text="Customer PO Number")
         self.tree.heading("name", text="Quote Description")
         self.tree.heading("required_date", text="Date Required")
-        self.tree.heading("gross_total", text="Gross Total (Â£/$)")
+        self.tree.heading(
+            "gross_total",
+            text=f"Gross Total ({get_currency_symbol(self.settings)})",
+        )
         self.tree.heading("author", text="Author")
         self.tree.heading("order_status", text="Status")
         self.tree.heading("job_card", text="Job Card")
@@ -839,6 +858,10 @@ class CncQuotesApp:
         self.tree.column("job_card", width=170, anchor=tk.CENTER, stretch=False)
 
         self.tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self.tree.bind(
+            "<<TreeviewSelect>>",
+            lambda event: self.update_schedule_button(),
+        )
         self.tree.bind("<Button-1>", self.handle_job_card_click, add="+")
         self.tree.bind("<Motion>", self.update_tree_cursor)
         self.tree.bind("<Leave>", lambda event: self.tree.configure(cursor=""))
@@ -988,6 +1011,10 @@ class CncQuotesApp:
             widget.after_idle(lambda: widget.winfo_exists() and self.apply_watermark(widget))
 
     def refresh_list(self):
+        self.tree.heading(
+            "gross_total",
+            text=f"Gross Total ({get_currency_symbol(self.settings)})",
+        )
         for row in self.tree.get_children():
             self.tree.delete(row)
         orders = [q for q in self.quotes if q.get("status", "quote") == "order"]
@@ -1098,7 +1125,7 @@ class CncQuotesApp:
                     q.get("customer_po_number", ""),
                     q.get("name", ""),
                     required_date,
-                    f"{gross_total:.2f}",
+                    format_currency(gross_total, self.settings),
                     q.get("created_by", ""),
                     (
                         "Pending"
@@ -1127,6 +1154,7 @@ class CncQuotesApp:
             self.paste_quote_button.pack_forget()
             self.convert_button.pack_forget()
             self.convert_to_quote_button.pack(side=tk.LEFT, padx=5, pady=8)
+            self.send_to_schedule_button.pack(side=tk.LEFT, padx=5, pady=8)
             self.search_frame.pack(side=tk.RIGHT, padx=8, pady=4)
             if not self.action_frame.winfo_manager():
                 self.action_frame.pack(side=tk.TOP, fill=tk.X, before=self.view_label)
@@ -1139,6 +1167,8 @@ class CncQuotesApp:
             self.convert_button.pack_forget()
         if self.current_view != "orders":
             self.convert_to_quote_button.pack_forget()
+            self.send_to_schedule_button.pack_forget()
+        self.update_schedule_button()
         for view, (button, color) in self.nav_buttons.items():
             is_current_view = view == self.current_view
             button.config(
@@ -2267,12 +2297,6 @@ class CncQuotesApp:
         ).grid(row=0, column=2, padx=(8, 0))
         update_end_date_display()
 
-        def open_stats_from_settings():
-            win.grab_release()
-            report = self.open_order_stats(parent=win)
-            if report is None:
-                win.grab_set()
-
         tools_frame = tk.LabelFrame(
             win,
             text="More Settings",
@@ -2286,7 +2310,7 @@ class CncQuotesApp:
             (
                 ("Links", lambda: self.open_links_settings_window(win)),
                 ("Rates", lambda: self.open_rates_settings_window(win)),
-                ("Stats", open_stats_from_settings),
+                ("Finance", lambda: self.open_finance_settings_window(win)),
                 ("Company Details", lambda: self.open_company_details_window(win)),
                 ("Excel Templates", lambda: self.open_excel_templates_window(win)),
             )
@@ -4502,6 +4526,7 @@ class CncQuotesApp:
 
         non_operation_settings = {
             "VAT_Rate",
+            "Currency_Code",
             "Starting_Quote_No",
             "Starting_Order_No",
             "Starting_Delivery_Note_No",
@@ -4535,7 +4560,12 @@ class CncQuotesApp:
         def add_operation_row(operation, rate):
             row = tk.Frame(operation_rows)
             row.pack(fill=tk.X, pady=3)
-            tk.Label(row, text=f"{operation} Rate:", width=28, anchor=tk.E).pack(
+            tk.Label(
+                row,
+                text=f"{operation} Rate ({get_currency_symbol(self.settings)}/h):",
+                width=28,
+                anchor=tk.E,
+            ).pack(
                 side=tk.LEFT, padx=(0, 8)
             )
             entry = tk.Entry(row, width=12)
@@ -4556,7 +4586,10 @@ class CncQuotesApp:
         new_operation_name = tk.Entry(add_frame, width=24)
         new_operation_name.grid(row=0, column=1, padx=8, pady=6, sticky="w")
         self.capitalize_words_on_focus_out(new_operation_name)
-        tk.Label(add_frame, text="Rate (/h):").grid(
+        tk.Label(
+            add_frame,
+            text=f"Rate ({get_currency_symbol(self.settings)}/h):",
+        ).grid(
             row=1, column=0, padx=8, pady=6, sticky="e"
         )
         new_operation_rate = tk.Entry(add_frame, width=12)
@@ -4879,6 +4912,7 @@ class CncQuotesApp:
         tk.Label(add_op_frame, text="Operation:").pack(side=tk.LEFT, padx=(0, 5))
         non_operation_settings = {
             "VAT_Rate",
+            "Currency_Code",
             "Starting_Quote_No",
             "Starting_Order_No",
             "Starting_Delivery_Note_No",
@@ -4911,7 +4945,10 @@ class CncQuotesApp:
         ent_time.pack(side=tk.LEFT, padx=5)
         self.clear_zero_on_click(ent_time)
 
-        tk.Label(add_op_frame, text="Rate (/h):").pack(side=tk.LEFT, padx=(10, 5))
+        tk.Label(
+            add_op_frame,
+            text=f"Rate ({get_currency_symbol(self.settings)}/h):",
+        ).pack(side=tk.LEFT, padx=(10, 5))
         ent_op_rate = tk.Entry(add_op_frame, width=8, justify="right")
         ent_op_rate.pack(side=tk.LEFT, padx=5)
 
@@ -4939,8 +4976,14 @@ class CncQuotesApp:
         op_tree.column("#0", width=45, anchor=tk.CENTER, stretch=False)
         op_tree.heading("type", text="Operation Type")
         op_tree.heading("time", text="Time (h)")
-        op_tree.heading("rate", text="Rate (/h)")
-        op_tree.heading("cost", text="Cost")
+        op_tree.heading(
+            "rate",
+            text=f"Rate ({get_currency_symbol(self.settings)}/h)",
+        )
+        op_tree.heading(
+            "cost",
+            text=f"Cost ({get_currency_symbol(self.settings)})",
+        )
 
         op_tree.column("type", width=150)
         op_tree.column("time", width=100, anchor=tk.CENTER)
@@ -5021,7 +5064,10 @@ class CncQuotesApp:
 
         lbl_item_total = tk.Label(
             footer_frame,
-            text="Unit Price: 0.00 | Line Total: 0.00",
+            text=(
+                f"Unit Price: {get_currency_symbol(self.settings)}0.00 | "
+                f"Line Total: {get_currency_symbol(self.settings)}0.00"
+            ),
             font=("Arial", 10, "bold"),
         )
         lbl_item_total.pack(side=tk.LEFT, padx=5)
@@ -5047,14 +5093,19 @@ class CncQuotesApp:
                     "",
                     tk.END,
                     text=str(line_number),
-                    values=(op["type"], f"{op['time']:.2f}", f"{op['rate']:.2f}", f"{op['cost']:.2f}"),
+                    values=(
+                        op["type"],
+                        f"{op['time']:.2f}",
+                        format_currency(op["rate"], self.settings),
+                        format_currency(op["cost"], self.settings),
+                    ),
                 )
 
             lbl_item_total.config(
                 text=(
-                    f"Unit Price: {item_total * (1 + markup / 100):.2f} | "
+                    f"Unit Price: {format_currency(item_total * (1 + markup / 100), self.settings)} | "
                     f"Line Total ({quantity} x unit price): "
-                    f"{item_total * quantity * (1 + markup / 100):.2f}"
+                    f"{format_currency(item_total * quantity * (1 + markup / 100), self.settings)}"
                 )
             )
             if resize_window:
@@ -5678,8 +5729,15 @@ class CncQuotesApp:
         items_tree.heading("quantity", text="Qty")
         items_tree.heading("req_date", text="Required Date")
         items_tree.heading("markup", text="Markup (%)")
-        items_tree.heading("unit_price", text="Unit Price ex VAT")
-        items_tree.heading("cost", text="Line Total ex VAT")
+        currency_symbol = get_currency_symbol(self.settings)
+        items_tree.heading(
+            "unit_price",
+            text=f"Unit Price ({currency_symbol}) ex VAT",
+        )
+        items_tree.heading(
+            "cost",
+            text=f"Line Total ({currency_symbol}) ex VAT",
+        )
 
         items_tree.column("name", width=200)
         items_tree.column("drawing_number", width=150)
@@ -5722,18 +5780,29 @@ class CncQuotesApp:
         if not is_order:
             self.clear_zero_on_click(ent_discount)
 
-        lbl_subtotal = tk.Label(totals_frame, text="Subtotal: 0.00")
-        lbl_markup_amount = tk.Label(totals_frame, text="Markup Amount: 0.00")
+        currency_symbol = get_currency_symbol(self.settings)
+        lbl_subtotal = tk.Label(
+            totals_frame,
+            text=f"Subtotal: {currency_symbol}0.00",
+        )
+        lbl_markup_amount = tk.Label(
+            totals_frame,
+            text=f"Markup Amount: {currency_symbol}0.00",
+        )
         lbl_markup_amount.grid(row=1, column=0, columnspan=2, sticky="e", pady=2)
         lbl_subtotal.grid(row=2, column=0, columnspan=2, sticky="e", pady=2)
 
-        lbl_net = tk.Label(totals_frame, text="Net Total: 0.00")
+        lbl_net = tk.Label(totals_frame, text=f"Net Total: {currency_symbol}0.00")
         lbl_net.grid(row=3, column=0, columnspan=2, sticky="e", pady=2)
 
-        lbl_vat = tk.Label(totals_frame, text="VAT Amount: 0.00")
+        lbl_vat = tk.Label(totals_frame, text=f"VAT Amount: {currency_symbol}0.00")
         lbl_vat.grid(row=4, column=0, columnspan=2, sticky="e", pady=2)
 
-        lbl_gross = tk.Label(totals_frame, text="Gross Total: 0.00", font=("Arial", 11, "bold"))
+        lbl_gross = tk.Label(
+            totals_frame,
+            text=f"Gross Total: {currency_symbol}0.00",
+            font=("Arial", 11, "bold"),
+        )
         lbl_gross.grid(row=5, column=0, columnspan=2, sticky="e", pady=5)
 
         def refresh_items_and_totals(*args):
@@ -5769,8 +5838,8 @@ class CncQuotesApp:
                         quantity,
                         item.get("req_date", ""),
                         f"{markup_val:.2f}",
-                        f"{unit_price:.2f}",
-                        f"{line_total:.2f}",
+                        format_currency(unit_price, self.settings),
+                        format_currency(line_total, self.settings),
                     ),
                 )
 
@@ -5791,11 +5860,19 @@ class CncQuotesApp:
             )
             vat_rate = self.settings.get("VAT_Rate", 20.0)
 
-            lbl_markup_amount.config(text=f"Markup Amount: {subtotal - cost_subtotal:.2f}")
-            lbl_subtotal.config(text=f"Subtotal: {subtotal:.2f}")
-            lbl_net.config(text=f"Net Total: {net_total:.2f}")
-            lbl_vat.config(text=f"VAT ({vat_rate}%): {vat_amt:.2f}")
-            lbl_gross.config(text=f"Gross Total: {gross_total:.2f}")
+            lbl_markup_amount.config(
+                text=f"Markup Amount: {format_currency(subtotal - cost_subtotal, self.settings)}"
+            )
+            lbl_subtotal.config(
+                text=f"Subtotal: {format_currency(subtotal, self.settings)}"
+            )
+            lbl_net.config(text=f"Net Total: {format_currency(net_total, self.settings)}")
+            lbl_vat.config(
+                text=f"VAT ({vat_rate}%): {format_currency(vat_amt, self.settings)}"
+            )
+            lbl_gross.config(
+                text=f"Gross Total: {format_currency(gross_total, self.settings)}"
+            )
             if is_order:
                 refresh_work_item_choices(selected_work_item)
 
@@ -5990,7 +6067,13 @@ class CncQuotesApp:
                 ("Quantity:", str(item.get("quantity", 1) or 1)),
                 ("Required Date:", item.get("req_date", "")),
                 ("Required Material:", item.get("material", "")),
-                ("Material Cost per Unit:", f"{float(item.get('material_cost', 0) or 0):.2f}"),
+                (
+                    "Material Cost per Unit:",
+                    format_currency(
+                        float(item.get("material_cost", 0) or 0),
+                        self.settings,
+                    ),
+                ),
                 ("Supplier:", item.get("supplier", "")),
                 ("MCT Number:", item.get("mct_number", "")),
                 ("Cast:", item.get("cast", "")),
@@ -6090,8 +6173,8 @@ class CncQuotesApp:
             for column, heading in (
                 ("type", "Operation"),
                 ("time", "Time / Unit (h)"),
-                ("rate", "Rate (/h)"),
-                ("cost", "Cost / Unit"),
+                ("rate", f"Rate ({get_currency_symbol(self.settings)}/h)"),
+                ("cost", f"Cost / Unit ({get_currency_symbol(self.settings)})"),
             ):
                 operation_tree.heading(column, text=heading)
             operation_tree.column("type", width=200)
@@ -6116,8 +6199,14 @@ class CncQuotesApp:
                     values=(
                         operation.get("type", ""),
                         f"{float(operation.get('time', 0) or 0):.2f}",
-                        f"{float(operation.get('rate', 0) or 0):.2f}",
-                        f"{float(operation.get('cost', 0) or 0):.2f}",
+                        format_currency(
+                            float(operation.get("rate", 0) or 0),
+                            self.settings,
+                        ),
+                        format_currency(
+                            float(operation.get("cost", 0) or 0),
+                            self.settings,
+                        ),
                     ),
                 )
 
@@ -6785,6 +6874,195 @@ class CncQuotesApp:
             None,
         )
 
+    def update_schedule_button(self):
+        if not hasattr(self, "send_to_schedule_button"):
+            return
+        order = self.get_selected_quote()
+        if not order or order.get("status") != "order":
+            self.send_to_schedule_button.config(
+                text="Send to Machine Shop Schedule",
+                state=tk.DISABLED,
+            )
+        elif order.get("sent_to_machineshop_schedule"):
+            self.send_to_schedule_button.config(
+                text="Already Sent to Machine Shop",
+                state=tk.DISABLED,
+            )
+        else:
+            self.send_to_schedule_button.config(
+                text="Send to Machine Shop Schedule",
+                state=tk.NORMAL,
+            )
+
+    def _schedule_database_path(self):
+        app_dir = self.store.base_dir
+        candidates = (
+            os.path.join(app_dir, "..", "Schedule", "Schedule", "config.json"),
+            os.path.join(app_dir, "Schedule", "Schedule", "config.json"),
+        )
+        for config_path in candidates:
+            if not os.path.isfile(config_path):
+                continue
+            with open(config_path, "r", encoding="utf-8") as config_file:
+                config = json.load(config_file)
+            database_path = config.get("db_file_path")
+            if database_path:
+                return os.path.abspath(database_path)
+            return os.path.abspath(
+                os.path.join(os.path.dirname(config_path), "cnc_schedule_db.json")
+            )
+        raise FileNotFoundError("Could not locate Schedule's config.json.")
+
+    def _write_schedule_database(self, database_path, data):
+        directory = os.path.dirname(database_path)
+        temp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                "w",
+                dir=directory,
+                delete=False,
+                encoding="utf-8",
+            ) as temp_file:
+                json.dump(data, temp_file, indent=4, ensure_ascii=False)
+                temp_path = temp_file.name
+            os.replace(temp_path, database_path)
+        finally:
+            if temp_path and os.path.exists(temp_path):
+                os.remove(temp_path)
+
+    def _add_order_to_schedule(self, order, order_number):
+        database_path = self._schedule_database_path()
+        with open(database_path, "r", encoding="utf-8") as database_file:
+            schedule_data = json.load(database_file)
+        if not isinstance(schedule_data, dict):
+            raise ValueError("The Schedule database has an invalid format.")
+
+        jobs = schedule_data.setdefault("jobs", {})
+        if not isinstance(jobs, dict):
+            raise ValueError("The jobs list in the Schedule database has an invalid format.")
+
+        job_number = str(order_number)
+        existing_job = jobs.get(job_number)
+        if job_number in jobs:
+            if (
+                isinstance(existing_job, dict)
+                and existing_job.get("source") == "wyceny"
+                and str(existing_job.get("source_order_number")) == job_number
+            ):
+                return database_path, False
+            raise ValueError(
+                f"Job number {job_number} already exists in the Schedule database."
+            )
+
+        client = str(order.get("customer", {}).get("name", "")).strip()
+        if not client:
+            raise ValueError("The order has no customer name.")
+
+        sub_items = []
+        for index, item in enumerate(order.get("items", []), 1):
+            due_date = item.get("req_date") or order.get("required_date", "")
+            sub_items.append({
+                "sub_no": f"{job_number}/{index}",
+                "name": str(item.get("name", "")).strip() or "Main Part",
+                "machine": "",
+                "operator": "",
+                "qty": str(item.get("quantity", 1) or 1),
+                "date": str(due_date),
+                "status": "TO DO",
+                "mct": str(item.get("mct_number", "")),
+                "drawing_number": str(item.get("drawing_number", "")),
+                "file": "",
+            })
+        if not sub_items:
+            raise ValueError("The order has no parts to add to the Schedule.")
+
+        jobs[job_number] = {
+            "client": client,
+            "po": str(order.get("customer_po_number", "")),
+            "sub_items": sub_items,
+            "source": "wyceny",
+            "source_order_number": job_number,
+        }
+        clients = schedule_data.setdefault("clients", [])
+        if client not in clients:
+            clients.append(client)
+        self._write_schedule_database(database_path, schedule_data)
+        return database_path, True
+
+    def _remove_order_from_schedule(self, database_path, order_number):
+        with open(database_path, "r", encoding="utf-8") as database_file:
+            schedule_data = json.load(database_file)
+        jobs = schedule_data.get("jobs", {})
+        job_number = str(order_number)
+        job = jobs.get(job_number)
+        if (
+            isinstance(job, dict)
+            and job.get("source") == "wyceny"
+            and str(job.get("source_order_number")) == job_number
+        ):
+            del jobs[job_number]
+            self._write_schedule_database(database_path, schedule_data)
+
+    def send_selected_order_to_schedule(self):
+        order = self.get_selected_quote()
+        if not order or order.get("status") != "order":
+            messagebox.showinfo(
+                "Information",
+                "Select an order to send to the Machine Shop Schedule.",
+            )
+            return
+        if self.show_changes_blocked():
+            return
+        if order.get("sent_to_machineshop_schedule"):
+            messagebox.showinfo(
+                "Already sent",
+                f"Order {order['number']} has already been sent to the Machine Shop Schedule.",
+            )
+            return
+
+        original_order = deepcopy(order)
+        try:
+            schedule_path, schedule_job_created = self._add_order_to_schedule(
+                order,
+                order["number"],
+            )
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            messagebox.showerror(
+                "Schedule update failed",
+                f"Order {order['number']} was not sent to the Machine Shop Schedule.\n\n{exc}",
+            )
+            return
+
+        order["sent_to_machineshop_schedule"] = True
+        try:
+            self.save_data()
+        except OSError as exc:
+            order.clear()
+            order.update(original_order)
+            if schedule_job_created:
+                try:
+                    self._remove_order_from_schedule(schedule_path, order["number"])
+                except (OSError, ValueError, json.JSONDecodeError) as rollback_error:
+                    messagebox.showerror(
+                        "Order save failed",
+                        f"Order {order['number']} was added to the schedule, but its sent status "
+                        f"could not be saved:\n{exc}\n\nRemove the schedule entry manually if needed:\n"
+                        f"{rollback_error}",
+                    )
+                    return
+            messagebox.showerror(
+                "Order save failed",
+                f"Could not save the schedule sent status for order {order['number']}:\n{exc}",
+            )
+            return
+
+        order_number = order["number"]
+        self.refresh_list()
+        messagebox.showinfo(
+            "Order sent",
+            f"Order {order_number} was sent to the Machine Shop Schedule.",
+        )
+
     def convert_to_order(self):
         if self.show_changes_blocked():
             return
@@ -6800,13 +7078,31 @@ class CncQuotesApp:
             return
 
         order_number = self.next_order_number()
-        self.remember_quote_number(quote_data["number"])
+        original_quote = deepcopy(quote_data)
         quote_data["quote_number"] = quote_data["number"]
         quote_data["status"] = "order"
         quote_data["number"] = order_number
         quote_data["order_status"] = "Pending"
-        self.save_data()
+        quote_data["order_date"] = date.today().isoformat()
+        quote_data.pop("sent_to_machineshop_schedule", None)
+        try:
+            self.save_data()
+        except OSError as exc:
+            quote_data.clear()
+            quote_data.update(original_quote)
+            messagebox.showerror(
+                "Order save failed",
+                f"The quote could not be saved as an order:\n{exc}",
+            )
+            return
+
+        self.remember_quote_number(original_quote["number"])
         self.refresh_list()
+        messagebox.showinfo(
+            "Order created",
+            f"Order {order_number} was created. Send it to the Machine Shop Schedule "
+            "using the button in the Orders list.",
+        )
 
     def convert_to_quote(self):
         if self.show_changes_blocked():
@@ -6828,6 +7124,8 @@ class CncQuotesApp:
         quote["status"] = "quote"
         quote["created_by"] = self.current_user
         quote.pop("order_status", None)
+        quote.pop("order_date", None)
+        quote.pop("sent_to_machineshop_schedule", None)
         quote.pop("customer_po_number", None)
         quote.pop("job_card_generated", None)
         quote.pop("job_card_generated_date", None)
@@ -6867,11 +7165,150 @@ class CncQuotesApp:
         )
         return unit_hours * int(item.get("quantity", 1) or 1)
 
+    def calculate_order_financials(self, order):
+        items = order.get("items", [])
+        if not items and "operations" in order:
+            items = [{
+                "material_cost": order.get("material_cost", 0),
+                "quantity": 1,
+                "operations": order["operations"],
+            }]
+        subtotal, discount, net, vat, gross = self.calculate_quote_totals(
+            items,
+            float(order.get("discount", 0.0)),
+        )
+        direct_cost = sum(
+            (
+                float(item.get("material_cost", 0) or 0)
+                + sum(
+                    float(operation.get("cost", 0) or 0)
+                    for operation in item.get("operations", [])
+                )
+            )
+            * int(item.get("quantity", 1) or 1)
+            for item in items
+        )
+        profit = net - direct_cost
+        return {
+            "subtotal": subtotal,
+            "discount": discount,
+            "net": net,
+            "vat": vat,
+            "gross": gross,
+            "direct_cost": direct_cost,
+            "profit": profit,
+            "margin": profit / net * 100 if net else 0.0,
+        }
+
+    def open_finance_settings_window(self, parent):
+        win = tk.Toplevel(parent)
+        win.title("Finance")
+        win.geometry("440x245")
+        win.resizable(False, False)
+        win.transient(parent)
+        win.grab_set()
+
+        currency_values = {
+            "GBP": "GBP - British Pound (\u00a3)",
+            "USD": "USD - US Dollar ($)",
+            "EUR": "EUR - Euro (\u20ac)",
+        }
+        currency_var = tk.StringVar(
+            value=currency_values.get(
+                self.settings.get("Currency_Code", "GBP"),
+                currency_values["GBP"],
+            )
+        )
+        tk.Label(win, text="Display currency:").pack(anchor=tk.W, padx=18, pady=(18, 5))
+        currency_picker = ttk.Combobox(
+            win,
+            textvariable=currency_var,
+            values=list(currency_values.values()),
+            state="readonly",
+            width=34,
+        )
+        currency_picker.pack(anchor=tk.W, padx=18)
+        tk.Label(
+            win,
+            text="Changes display only; amounts are not converted using exchange rates.",
+            fg="#475569",
+            wraplength=400,
+            justify=tk.LEFT,
+        ).pack(anchor=tk.W, padx=18, pady=(8, 12))
+
+        def save_currency():
+            if self.show_changes_blocked(win):
+                return False
+            selected_code = next(
+                (
+                    code for code, label in currency_values.items()
+                    if label == currency_var.get()
+                ),
+                None,
+            )
+            if selected_code is None:
+                messagebox.showerror(
+                    "Invalid currency",
+                    "Select a currency from the list.",
+                    parent=win,
+                )
+                return False
+            previous_code = self.settings.get("Currency_Code")
+            self.settings["Currency_Code"] = selected_code
+            try:
+                self.save_settings()
+            except OSError as exc:
+                if previous_code is None:
+                    self.settings.pop("Currency_Code", None)
+                else:
+                    self.settings["Currency_Code"] = previous_code
+                messagebox.showerror(
+                    "Save failed",
+                    f"Could not save the display currency:\n{exc}",
+                    parent=win,
+                )
+                return False
+            self.refresh_list()
+            return True
+
+        def open_financial_report():
+            if not save_currency():
+                return
+            win.grab_release()
+            report = self.open_order_stats(parent=win)
+            if report is None:
+                win.grab_set()
+
+        buttons = tk.Frame(win)
+        buttons.pack(pady=(0, 14))
+        tk.Button(
+            buttons,
+            text="Save Currency",
+            command=save_currency,
+            bg="#2196F3",
+            fg="white",
+            width=15,
+        ).pack(side=tk.LEFT, padx=5)
+        tk.Button(
+            buttons,
+            text="Financial Report",
+            command=open_financial_report,
+            width=17,
+        ).pack(side=tk.LEFT, padx=5)
+
+        def close_finance():
+            win.destroy()
+            if parent.winfo_exists():
+                parent.grab_set()
+
+        win.protocol("WM_DELETE_WINDOW", close_finance)
+        return win
+
     def open_order_stats(self, parent=None):
         orders = [quote for quote in self.quotes if quote.get("status") == "order"]
         if not orders:
             messagebox.showinfo(
-                "Order Stats",
+                "Financial Report",
                 "There are no orders to include in the financial report.",
                 parent=parent or self.root,
             )
@@ -6879,98 +7316,145 @@ class CncQuotesApp:
 
         report = tk.Toplevel(parent or self.root)
         report.title("Order Financial Report")
-        report.geometry("1250x700")
+        report.geometry("1450x760")
         self.maximize_window(report)
         report.transient(parent or self.root)
 
-        totals = {"subtotal": 0.0, "discount": 0.0, "net": 0.0, "vat": 0.0, "gross": 0.0}
-        status_counts = {
-            "Pending": 0,
-            "Completed": 0,
-            "Invoiced": 0,
-        }
-        report_rows = []
-        for quote in sorted(orders, key=lambda item: int(item.get("number", 0))):
-            items = quote.get("items", [])
-            if not items and "operations" in quote:
-                items = [{"operations": quote["operations"]}]
-            discount_pct = float(quote.get("discount", 0.0))
-            subtotal, discount, net, vat, gross = self.calculate_quote_totals(
-                items,
-                discount_pct,
-            )
-            status = (
-                "Pending"
-                if quote.get("order_status") == "Generated"
-                else quote.get("order_status", "Pending")
-            )
-            status_counts[status] = status_counts.get(status, 0) + 1
-            totals["subtotal"] += subtotal
-            totals["discount"] += discount
-            totals["net"] += net
-            totals["vat"] += vat
-            totals["gross"] += gross
+        def parse_report_date(value):
+            value = str(value or "").strip()
+            if not value:
+                return None
+            for date_format in ("%Y-%m-%d", "%d.%m.%Y", "%d-%m-%Y"):
+                try:
+                    return datetime.strptime(value, date_format).date()
+                except ValueError:
+                    continue
+            return None
 
-            customer = quote.get("customer", "")
-            customer_name = customer.get("name", "") if isinstance(customer, dict) else customer
-            report_rows.append(
-                (
-                    quote.get("number", ""),
-                    customer_name,
-                    quote.get("name", ""),
-                    status,
-                    subtotal,
-                    discount,
-                    net,
-                    vat,
-                    gross,
-                )
-            )
-
-        summary = tk.LabelFrame(report, text="Financial Summary - All Orders")
-        summary.pack(fill=tk.X, padx=10, pady=(10, 5))
-        summary_text = (
-            f"Orders: {len(orders)}    "
-            f"Pending: {status_counts.get('Pending', 0)}    "
-            f"Completed: {status_counts.get('Completed', 0)}    "
-            f"Invoiced: {status_counts.get('Invoiced', 0)}"
+        filter_frame = tk.LabelFrame(report, text="Order date range")
+        filter_frame.pack(fill=tk.X, padx=10, pady=(10, 5))
+        start_var = tk.StringVar()
+        end_var = tk.StringVar()
+        tk.Label(filter_frame, text="From (DD.MM.YYYY):").grid(
+            row=0, column=0, padx=(8, 4), pady=8, sticky="e"
         )
-        tk.Label(summary, text=summary_text, font=("Arial", 10, "bold")).pack(anchor=tk.W, padx=8, pady=5)
-
-        totals_text = (
-            f"Subtotal: {totals['subtotal']:.2f}    "
-            f"Discount: {totals['discount']:.2f}    "
-            f"Net: {totals['net']:.2f}    "
-            f"VAT: {totals['vat']:.2f}    "
-            f"Gross: {totals['gross']:.2f}"
+        start_entry = tk.Entry(filter_frame, textvariable=start_var, width=14)
+        start_entry.grid(row=0, column=1, padx=4, pady=8)
+        tk.Label(filter_frame, text="To (DD.MM.YYYY):").grid(
+            row=0, column=2, padx=(12, 4), pady=8, sticky="e"
         )
-        tk.Label(summary, text=totals_text, font=("Arial", 11, "bold")).pack(anchor=tk.W, padx=8, pady=(0, 6))
+        end_entry = tk.Entry(filter_frame, textvariable=end_var, width=14)
+        end_entry.grid(row=0, column=3, padx=4, pady=8)
+        date_status = tk.Label(filter_frame, anchor=tk.W, fg="#475569")
+        date_status.grid(row=0, column=6, padx=10, pady=8, sticky="ew")
+        filter_frame.columnconfigure(6, weight=1)
+
+        def choose_date(entry):
+            initial_date = parse_report_date(entry.get()) or date.today()
+
+            def set_date(selected_date):
+                entry.delete(0, tk.END)
+                entry.insert(0, selected_date.strftime("%d.%m.%Y"))
+
+            self.open_required_date_calendar(report, initial_date, set_date)
+
+        tk.Button(
+            filter_frame,
+            text="Choose",
+            command=lambda: choose_date(start_entry),
+        ).grid(row=0, column=4, padx=4, pady=8)
+        tk.Button(
+            filter_frame,
+            text="Choose",
+            command=lambda: choose_date(end_entry),
+        ).grid(row=0, column=5, padx=4, pady=8)
+
+        report_actions = tk.Frame(report)
+        report_actions.pack(fill=tk.X, padx=10, pady=(0, 5))
+        tk.Button(
+            report_actions,
+            text="Print / Export PDF",
+            command=lambda: export_report_pdf(),
+            bg="#2563EB",
+            fg="white",
+            width=20,
+            height=2,
+            font=("Arial", 10, "bold"),
+        ).pack(side=tk.LEFT, padx=4)
+
+        summary = tk.LabelFrame(report, text="Financial Summary")
+        summary.pack(fill=tk.X, padx=10, pady=5)
+        summary_counts = tk.Label(summary, font=("Arial", 10, "bold"), anchor=tk.W)
+        summary_counts.pack(anchor=tk.W, padx=8, pady=(5, 2))
+        summary_totals = tk.Label(
+            summary,
+            font=("Arial", 10, "bold"),
+            anchor=tk.W,
+            justify=tk.LEFT,
+            wraplength=1300,
+        )
+        summary_totals.pack(anchor=tk.W, padx=8, pady=(0, 3))
+        summary_note = tk.Label(
+            summary,
+            text="Estimated profit = net sales minus recorded material and operation costs; excludes overheads.",
+            fg="#475569",
+            anchor=tk.W,
+        )
+        summary_note.pack(anchor=tk.W, padx=8, pady=(0, 5))
 
         table_frame = tk.Frame(report)
         table_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=5)
-        columns = ("number", "customer", "description", "status", "subtotal", "discount", "net", "vat", "gross")
+        columns = (
+            "date",
+            "number",
+            "customer",
+            "description",
+            "status",
+            "subtotal",
+            "discount",
+            "net",
+            "vat",
+            "gross",
+            "direct_cost",
+            "profit",
+            "margin",
+        )
         table = GridTreeview(table_frame, columns=columns, show="tree headings")
         table.heading("#0", text="Line")
-        table.column("#0", width=50, anchor=tk.CENTER, stretch=False)
+        table.column("#0", width=45, anchor=tk.CENTER, stretch=False)
         headings = {
+            "date": "Order Date",
             "number": "Order No.",
             "customer": "Customer",
             "description": "Description",
             "status": "Status",
             "subtotal": "Subtotal",
             "discount": "Discount",
-            "net": "Net",
+            "net": "Net Sales",
             "vat": "VAT",
             "gross": "Gross",
+            "direct_cost": "Direct Cost",
+            "profit": "Est. Profit",
+            "margin": "Margin %",
         }
         for column, heading in headings.items():
             table.heading(column, text=heading)
-        table.column("number", width=75, anchor=tk.CENTER)
-        table.column("customer", width=170)
-        table.column("description", width=190)
-        table.column("status", width=90, anchor=tk.CENTER)
-        for column in ("subtotal", "discount", "net", "vat", "gross"):
-            table.column(column, width=95, anchor=tk.E)
+        table.column("date", width=95, anchor=tk.CENTER)
+        table.column("number", width=70, anchor=tk.CENTER)
+        table.column("customer", width=145)
+        table.column("description", width=150)
+        table.column("status", width=80, anchor=tk.CENTER)
+        for column in (
+            "subtotal",
+            "discount",
+            "net",
+            "vat",
+            "gross",
+            "direct_cost",
+            "profit",
+        ):
+            table.column(column, width=100, anchor=tk.E)
+        table.column("margin", width=75, anchor=tk.E)
 
         scrollbar_y = ttk.Scrollbar(table_frame, orient=tk.VERTICAL, command=table.yview)
         scrollbar_x = ttk.Scrollbar(table_frame, orient=tk.HORIZONTAL, command=table.xview)
@@ -6981,24 +7465,226 @@ class CncQuotesApp:
         table_frame.rowconfigure(0, weight=1)
         table_frame.columnconfigure(0, weight=1)
 
-        for line_number, values in enumerate(report_rows, start=1):
-            number, customer, description, status, subtotal, discount, net, vat, gross = values
-            table.insert(
-                "",
-                tk.END,
-                text=str(line_number),
-                values=(
-                    number,
-                    customer,
-                    description,
-                    status,
-                    f"{subtotal:.2f}",
-                    f"{discount:.2f}",
-                    f"{net:.2f}",
-                    f"{vat:.2f}",
-                    f"{gross:.2f}",
+        report_snapshot = {}
+
+        def update_report():
+            start_text = start_var.get().strip()
+            end_text = end_var.get().strip()
+            start_date = parse_report_date(start_text) if start_text else None
+            end_date = parse_report_date(end_text) if end_text else None
+            if start_text and start_date is None:
+                messagebox.showerror(
+                    "Invalid date",
+                    "Enter the start date as DD.MM.YYYY.",
+                    parent=report,
+                )
+                return False
+            if end_text and end_date is None:
+                messagebox.showerror(
+                    "Invalid date",
+                    "Enter the end date as DD.MM.YYYY.",
+                    parent=report,
+                )
+                return False
+            if start_date and end_date and start_date > end_date:
+                messagebox.showerror(
+                    "Invalid date range",
+                    "The start date must be on or before the end date.",
+                    parent=report,
+                )
+                return False
+
+            date_filter_active = bool(start_text or end_text)
+            matching_orders = []
+            undated_count = 0
+            for order in orders:
+                order_date = parse_report_date(order.get("order_date"))
+                if order_date is None:
+                    undated_count += 1
+                    if date_filter_active:
+                        continue
+                if start_date and (order_date is None or order_date < start_date):
+                    continue
+                if end_date and (order_date is None or order_date > end_date):
+                    continue
+                matching_orders.append((order, order_date))
+
+            totals = {
+                "subtotal": 0.0,
+                "discount": 0.0,
+                "net": 0.0,
+                "vat": 0.0,
+                "gross": 0.0,
+                "direct_cost": 0.0,
+                "profit": 0.0,
+            }
+            status_counts = {"Pending": 0, "Completed": 0, "Invoiced": 0}
+            report_rows = []
+            for order, order_date in sorted(
+                matching_orders,
+                key=lambda pair: (
+                    pair[1] or date.min,
+                    str(pair[0].get("number", "")),
                 ),
+            ):
+                financials = self.calculate_order_financials(order)
+                status = (
+                    "Pending"
+                    if order.get("order_status") == "Generated"
+                    else order.get("order_status", "Pending")
+                )
+                status_counts[status] = status_counts.get(status, 0) + 1
+                for key in totals:
+                    totals[key] += financials[key]
+
+                customer = order.get("customer", "")
+                customer_name = (
+                    customer.get("name", "")
+                    if isinstance(customer, dict)
+                    else customer
+                )
+                report_rows.append((
+                    order_date.strftime("%d.%m.%Y") if order_date else "Undated",
+                    order.get("number", ""),
+                    customer_name,
+                    order.get("name", ""),
+                    status,
+                    financials["subtotal"],
+                    financials["discount"],
+                    financials["net"],
+                    financials["vat"],
+                    financials["gross"],
+                    financials["direct_cost"],
+                    financials["profit"],
+                    financials["margin"],
+                ))
+
+            total_margin = totals["profit"] / totals["net"] * 100 if totals["net"] else 0.0
+            period_text = (
+                f"Period: {start_date.strftime('%d.%m.%Y') if start_date else 'earliest'}"
+                f" to {end_date.strftime('%d.%m.%Y') if end_date else 'latest'}"
+                if date_filter_active
+                else "Period: all orders"
             )
+            date_status.config(
+                text=(
+                    f"{period_text} | {len(matching_orders)} orders"
+                    + (
+                        f" | {undated_count} without order date excluded"
+                        if date_filter_active and undated_count
+                        else ""
+                    )
+                )
+            )
+            summary_counts.config(
+                text=(
+                    f"Orders: {len(matching_orders)}    "
+                    f"Pending: {status_counts.get('Pending', 0)}    "
+                    f"Completed: {status_counts.get('Completed', 0)}    "
+                    f"Invoiced: {status_counts.get('Invoiced', 0)}"
+                    + (
+                        f"    Undated: {undated_count}"
+                        if not date_filter_active and undated_count
+                        else ""
+                    )
+                )
+            )
+            summary_totals.config(
+                text=(
+                    f"Subtotal: {format_currency(totals['subtotal'], self.settings)}    "
+                    f"Discount: {format_currency(totals['discount'], self.settings)}    "
+                    f"Net Sales: {format_currency(totals['net'], self.settings)}    "
+                    f"VAT: {format_currency(totals['vat'], self.settings)}    "
+                    f"Gross: {format_currency(totals['gross'], self.settings)}\n"
+                    f"Direct Cost: {format_currency(totals['direct_cost'], self.settings)}    "
+                    f"Estimated Profit: {format_currency(totals['profit'], self.settings)}    "
+                    f"Overall Margin: {total_margin:.2f}%"
+                )
+            )
+            report_snapshot.clear()
+            report_snapshot.update({
+                "rows": report_rows,
+                "totals": totals.copy(),
+                "total_margin": total_margin,
+                "period": period_text,
+                "order_count": len(matching_orders),
+                "status_counts": status_counts.copy(),
+                "undated_count": undated_count,
+                "date_filter_active": date_filter_active,
+            })
+            for row in table.get_children():
+                table.delete(row)
+            for line_number, row in enumerate(report_rows, start=1):
+                table.insert(
+                    "",
+                    tk.END,
+                    text=str(line_number),
+                    values=(
+                        *row[:5],
+                        *(format_currency(amount, self.settings) for amount in row[5:12]),
+                        f"{row[12]:.2f}%",
+                    ),
+                )
+            return True
+
+        def export_report_pdf():
+            if not update_report():
+                return
+            currency_code = str(self.settings.get("Currency_Code", "GBP")).upper()
+            output_directory = str(
+                self.settings.get("Pdf_Output_Directory", "")
+            ).strip()
+            if not os.path.isdir(output_directory):
+                output_directory = self.store.base_dir
+            output_path = filedialog.asksaveasfilename(
+                parent=report,
+                title="Save Financial Report PDF",
+                initialdir=output_directory,
+                initialfile=f"Financial_Report_{date.today().isoformat()}.pdf",
+                defaultextension=".pdf",
+                filetypes=[("PDF files", "*.pdf")],
+            )
+            if not output_path:
+                return
+
+            try:
+                generate_financial_report_pdf(
+                    output_path,
+                    report_snapshot,
+                    currency_code,
+                )
+            except (OSError, RuntimeError, UnicodeEncodeError, ValueError) as exc:
+                messagebox.showerror(
+                    "PDF export failed",
+                    f"Could not save the financial report:\n{exc}",
+                    parent=report,
+                )
+                return
+            messagebox.showinfo(
+                "PDF exported",
+                f"Financial report saved to:\n{output_path}",
+                parent=report,
+            )
+
+        tk.Button(
+            filter_frame,
+            text="Apply Filter",
+            command=update_report,
+            bg="#2196F3",
+            fg="white",
+        ).grid(row=0, column=7, padx=(8, 4), pady=8)
+
+        def clear_filter():
+            start_var.set("")
+            end_var.set("")
+            update_report()
+
+        tk.Button(
+            filter_frame,
+            text="Clear",
+            command=clear_filter,
+        ).grid(row=0, column=8, padx=4, pady=8)
+        update_report()
 
         def close_report():
             report.destroy()
@@ -7006,7 +7692,14 @@ class CncQuotesApp:
                 parent.grab_set()
 
         report.protocol("WM_DELETE_WINDOW", close_report)
-        tk.Button(report, text="Close", command=close_report, width=12).pack(pady=(2, 10))
+        report_buttons = tk.Frame(report)
+        report_buttons.pack(pady=(2, 10))
+        tk.Button(
+            report_buttons,
+            text="Close",
+            command=close_report,
+            width=12,
+        ).pack(side=tk.LEFT, padx=5)
         if parent is not None:
             report.grab_set()
         return report

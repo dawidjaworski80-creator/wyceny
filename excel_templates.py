@@ -10,7 +10,7 @@ import tempfile
 import threading
 from datetime import date, datetime
 
-from data_store import clean_address
+from data_store import clean_address, get_currency_symbol
 
 _worker = None
 _script_directory = None
@@ -68,7 +68,13 @@ function Set-CellTokens($Cell, $Value, $Tokens) {
             }
             else {
                 if ($script:moneyKeys -contains $key) {
-                    $Cell.NumberFormat = '0.00'
+                    $currencySymbol = [string]$Tokens['currency_symbol']
+                    if ($currencySymbol) {
+                        $Cell.NumberFormat = '"' + $currencySymbol.Replace('"', '""') + '" #,##0.00'
+                    }
+                    else {
+                        $Cell.NumberFormat = '0.00'
+                    }
                 }
                 $Cell.Formula = [string]$replacement
             }
@@ -368,7 +374,7 @@ def _number(value):
         return 0.0
 
 
-def _item_values(item, index, legacy_markup=0.0):
+def _item_values(item, index, legacy_markup=0.0, currency_symbol=""):
     quantity = int(item.get("quantity", 1) or 1)
     material_cost = _number(item.get("material_cost"))
     operations = item.get("operations", [])
@@ -384,6 +390,7 @@ def _item_values(item, index, legacy_markup=0.0):
         "revision": str(item.get("revision", "")),
         "quantity": quantity,
         "item_required_date": _format_date(item.get("req_date", "")),
+        "currency_symbol": currency_symbol,
         "material": str(item.get("material", "")),
         "supplier": str(item.get("supplier", "")),
         "material_unit_cost": material_cost,
@@ -408,7 +415,12 @@ def _common_values(document_type, data, settings):
     }[document_type]
     subtotal = 0.0
     for item in _get_items(data):
-        row = _item_values(item, 1, _number(data.get("markup")))
+        row = _item_values(
+            item,
+            1,
+            _number(data.get("markup")),
+            get_currency_symbol(settings),
+        )
         subtotal += row["line_total"]
     discount_percent = _number(data.get("discount"))
     discount_amount = subtotal * discount_percent / 100
@@ -448,6 +460,7 @@ def _common_values(document_type, data, settings):
         "vat_rate": vat_rate,
         "vat_amount": vat_amount,
         "grand_total": net_total + vat_amount,
+        "currency_symbol": get_currency_symbol(settings),
     }
     return values
 
@@ -457,7 +470,12 @@ def _build_job_cards(data, common_values):
     legacy_markup = _number(data.get("markup"))
     cards = []
     for index, item in enumerate(items, start=1):
-        item_values = _item_values(item, index, legacy_markup)
+        item_values = _item_values(
+            item,
+            index,
+            legacy_markup,
+            common_values.get("currency_symbol", ""),
+        )
         values = dict(common_values)
         values.update(item_values)
         if len(items) > 1:
@@ -471,6 +489,7 @@ def _build_job_cards(data, common_values):
                 "operation_time": _number(operation.get("time")),
                 "operation_rate": _number(operation.get("rate")),
                 "operation_cost": _number(operation.get("cost")),
+                "currency_symbol": common_values.get("currency_symbol", ""),
             })
         cards.append({"values": values, "operations": operation_rows})
     return cards
@@ -657,7 +676,12 @@ def generate_excel_document(document_type, data, settings):
             raise RuntimeError("This document has no items to include.")
         payload["values"] = common_values
         payload["items"] = [
-            _item_values(item, index, _number(data.get("markup")))
+            _item_values(
+                item,
+                index,
+                _number(data.get("markup")),
+                common_values["currency_symbol"],
+            )
             for index, item in enumerate(items, start=1)
         ]
 

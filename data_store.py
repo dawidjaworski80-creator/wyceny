@@ -18,6 +18,20 @@ def clean_address(value: Any) -> str:
 
 
 PASSWORD_ITERATIONS = 200_000
+CURRENCY_SYMBOLS = {
+    "GBP": "\u00a3",
+    "USD": "$",
+    "EUR": "\u20ac",
+}
+
+
+def get_currency_symbol(settings: Dict[str, Any]) -> str:
+    currency_code = str(settings.get("Currency_Code", "GBP")).upper()
+    return CURRENCY_SYMBOLS.get(currency_code, CURRENCY_SYMBOLS["GBP"])
+
+
+def format_currency(amount: Any, settings: Dict[str, Any]) -> str:
+    return f"{get_currency_symbol(settings)}{float(amount):,.2f}"
 
 
 def make_password_record(password: str) -> Dict[str, Any]:
@@ -98,6 +112,7 @@ class DataStore:
             "Phosphate": 30.0,
             "Blasting": 25.0,
             "VAT_Rate": 20.0,
+            "Currency_Code": "GBP",
             "Starting_Quote_No": 1,
             "Starting_Order_No": 1,
             "Starting_Delivery_Note_No": 1,

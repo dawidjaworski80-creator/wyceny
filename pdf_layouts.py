@@ -1,12 +1,154 @@
 from copy import deepcopy
-from datetime import datetime
+from datetime import date, datetime
 import math
 
-from data_store import clean_address
+from data_store import clean_address, get_currency_symbol
 
 
 PAGE_WIDTH = 210
 PAGE_HEIGHT = 297
+
+
+def _format_pdf_currency(amount, settings):
+    currency_code = str(settings.get("Currency_Code", "GBP")).upper()
+    symbol = "EUR " if currency_code == "EUR" else get_currency_symbol(settings)
+    return f"{symbol}{float(amount):,.2f}"
+
+
+def generate_financial_report_pdf(output_path, report_data, currency_code):
+    import os
+
+    try:
+        from fpdf import FPDF
+    except ImportError as exc:
+        raise RuntimeError("FPDF library not installed. Please install fpdf2.") from exc
+
+    currency_code = str(currency_code).upper()
+    currency_label = {
+        "GBP": "\u00a3",
+        "USD": "$",
+        "EUR": "EUR ",
+    }.get(currency_code, currency_code + " ")
+
+    def pdf_text(value):
+        return str(value).encode("latin-1", errors="replace").decode("latin-1")
+
+    column_headers = (
+        "Date",
+        "Order",
+        "Customer",
+        "Description",
+        "Status",
+        "Subtotal",
+        "Discount",
+        "Net Sales",
+        "VAT",
+        "Gross",
+        "Direct Cost",
+        "Est. Profit",
+        "Margin %",
+    )
+    column_widths = (20, 16, 36, 44, 20, 27, 24, 27, 22, 25, 27, 27, 20)
+
+    class FinancialReportPDF(FPDF):
+        def header(self):
+            self.set_font("Arial", "B", 15)
+            self.cell(0, 9, "Order Financial Report", ln=1)
+            self.set_font("Arial", "", 9)
+            self.cell(0, 6, pdf_text(report_data["period"]), ln=1)
+            self.cell(
+                0,
+                6,
+                f"Generated: {date.today().strftime('%d.%m.%Y')} | "
+                f"Currency: {currency_code}",
+                ln=1,
+            )
+            self.ln(3)
+
+        def footer(self):
+            self.set_y(-10)
+            self.set_font("Arial", "I", 8)
+            self.cell(0, 5, f"Page {self.page_no()}", align="R")
+
+    pdf = FinancialReportPDF(orientation="L", unit="mm", format="A3")
+    pdf.set_margins(10, 10, 10)
+    pdf.set_auto_page_break(auto=True, margin=14)
+    pdf.add_page()
+    pdf.set_font("Arial", "B", 9)
+    counts = report_data["status_counts"]
+    pdf.cell(
+        0,
+        6,
+        pdf_text(
+            f"Orders: {report_data['order_count']} | "
+            f"Pending: {counts.get('Pending', 0)} | "
+            f"Completed: {counts.get('Completed', 0)} | "
+            f"Invoiced: {counts.get('Invoiced', 0)}"
+        ),
+        ln=1,
+    )
+    totals = report_data["totals"]
+    pdf.set_font("Arial", "", 8)
+    summary_lines = (
+        f"Subtotal: {currency_label}{totals['subtotal']:,.2f} | "
+        f"Discount: {currency_label}{totals['discount']:,.2f} | "
+        f"Net Sales: {currency_label}{totals['net']:,.2f} | "
+        f"VAT: {currency_label}{totals['vat']:,.2f}",
+        f"Gross: {currency_label}{totals['gross']:,.2f} | "
+        f"Direct Cost: {currency_label}{totals['direct_cost']:,.2f} | "
+        f"Estimated Profit: {currency_label}{totals['profit']:,.2f} | "
+        f"Overall Margin: {report_data['total_margin']:.2f}%",
+    )
+    for summary_line in summary_lines:
+        pdf.cell(0, 6, pdf_text(summary_line), ln=1)
+    pdf.multi_cell(
+        0,
+        5,
+        pdf_text(
+            "Estimated profit is net sales minus recorded material and "
+            "operation costs; excludes overheads."
+        ),
+    )
+    pdf.ln(3)
+
+    def draw_table_header():
+        pdf.set_font("Arial", "B", 7)
+        for header, width in zip(column_headers, column_widths):
+            pdf.cell(width, 8, pdf_text(header), border=1, align="C")
+        pdf.ln()
+        pdf.set_font("Arial", "", 7)
+
+    draw_table_header()
+    for row in report_data["rows"]:
+        if pdf.get_y() + 8 > pdf.page_break_trigger:
+            pdf.add_page()
+            draw_table_header()
+        display_values = (
+            row[0],
+            row[1],
+            row[2],
+            row[3],
+            row[4],
+            *(f"{currency_label}{amount:,.2f}" for amount in row[5:12]),
+            f"{row[12]:.2f}%",
+        )
+        for index, (value, width) in enumerate(zip(display_values, column_widths)):
+            text = pdf_text(value)
+            if index in (2, 3):
+                while text and pdf.get_string_width(text) > width - 2:
+                    text = text[:-1]
+            pdf.cell(
+                width,
+                8,
+                text,
+                border=1,
+                align="L" if index in (2, 3) else "R",
+            )
+        pdf.ln()
+
+    pdf.output(output_path)
+    return os.path.abspath(output_path)
+
 
 FIELD_CATALOG = {
     "quote": (
@@ -241,7 +383,7 @@ def _table_cell_text(value, pdf, width):
     return text + ellipsis if text else ""
 
 
-def _item_table_rows(document_type, data):
+def _item_table_rows(document_type, data, settings):
     items = [dict(item) for item in data.get("items", [])]
     if not items and "operations" in data:
         items = [
@@ -287,9 +429,12 @@ def _item_table_rows(document_type, data):
             "required_date": required_date,
             "material": item.get("material", ""),
             "supplier": item.get("supplier", ""),
-            "material_unit_cost": f"{material_cost:.2f}",
-            "unit_price": f"{unit_price:.2f}",
-            "line_total": f"{unit_price * quantity:.2f}",
+            "material_unit_cost": _format_pdf_currency(material_cost, settings),
+            "unit_price": _format_pdf_currency(unit_price, settings),
+            "line_total": _format_pdf_currency(
+                unit_price * quantity,
+                settings,
+            ),
         }
         if document_type == "delivery_note":
             row["quantity"] = item.get("quantity", 1) or 1
@@ -297,7 +442,7 @@ def _item_table_rows(document_type, data):
     return rows
 
 
-def _render_items_table(pdf, document_type, data, element, label):
+def _render_items_table(pdf, document_type, data, settings, element, label):
     available_columns = dict(TABLE_COLUMN_CATALOG[document_type])
     columns = [
         column
@@ -319,7 +464,7 @@ def _render_items_table(pdf, document_type, data, element, label):
         width * column_weights[column] / total_weight
         for column in columns
     ]
-    rows = _item_table_rows(document_type, data)
+    rows = _item_table_rows(document_type, data, settings)
 
     pdf.set_text_color(17, 24, 39)
     pdf.set_font(str(element.get("font", "Arial")), "B", max(5, font_size))
@@ -421,9 +566,9 @@ def _field_values(document_type, data, settings):
             ),
             "items_table": "",
             "totals_block": (
-                f"Total (ex VAT): {net_total:.2f}\n"
-                f"VAT ({vat_rate:g}%): {vat_total:.2f}\n"
-                f"Total (inc VAT): {net_total + vat_total:.2f}"
+                f"Total (ex VAT): {_format_pdf_currency(net_total, settings)}\n"
+                f"VAT ({vat_rate:g}%): {_format_pdf_currency(vat_total, settings)}\n"
+                f"Total (inc VAT): {_format_pdf_currency(net_total + vat_total, settings)}"
             ),
         })
     elif document_type == "delivery_note":
@@ -513,6 +658,7 @@ def render_layout_pdf(pdf, document_type, data, settings):
                 pdf,
                 document_type,
                 data,
+                settings,
                 element,
                 element.get("label", ""),
             )
