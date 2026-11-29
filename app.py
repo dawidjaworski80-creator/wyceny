@@ -854,10 +854,10 @@ class CncQuotesApp:
         )
         self.export_list_button.pack(side=tk.LEFT, padx=5, pady=8)
         self.search_var = tk.StringVar()
-        self.search_frame = tk.Frame(self.action_frame, bg="#F1F5F9")
+        self.search_frame = tk.Frame(self.root, bg="#F1F5F9")
         tk.Label(
             self.search_frame,
-            text="Search name, drawing, order/quote no. or Customer PO:",
+            text="Find quote by name, customer or drawing no.:",
             bg="#F1F5F9",
         ).pack(side=tk.LEFT, padx=(8, 4))
         self.search_entry = tk.Entry(self.search_frame, textvariable=self.search_var, width=24)
@@ -1322,6 +1322,7 @@ class CncQuotesApp:
             )
 
         self.schedule_autosize_columns()
+        self.update_view_controls()
 
     def sort_main_list(self, column):
         if self.sort_column == column:
@@ -1331,6 +1332,7 @@ class CncQuotesApp:
             self.sort_reverse = False
         self.refresh_list()
 
+    def update_view_controls(self):
         is_orders = self.current_view in ("orders", "home")
         self.edit_button.config(text="Edit Order" if is_orders else "Edit Quote")
         self.delete_button.config(text="Delete Order" if is_orders else "Delete Quote")
@@ -1339,7 +1341,6 @@ class CncQuotesApp:
             self.paste_quote_button.pack(side=tk.LEFT, padx=5, pady=8)
             self.convert_button.pack(side=tk.LEFT, padx=5, pady=8)
             self.convert_to_quote_button.pack_forget()
-            self.search_frame.pack(side=tk.RIGHT, padx=8, pady=4)
             if not self.action_frame.winfo_manager():
                 self.action_frame.pack(side=tk.TOP, fill=tk.X, before=self.view_label)
         elif self.current_view == "orders":
@@ -1348,7 +1349,6 @@ class CncQuotesApp:
             self.convert_button.pack_forget()
             self.convert_to_quote_button.pack(side=tk.LEFT, padx=5, pady=8)
             self.send_to_schedule_button.pack(side=tk.LEFT, padx=5, pady=8)
-            self.search_frame.pack(side=tk.RIGHT, padx=8, pady=4)
             if not self.action_frame.winfo_manager():
                 self.action_frame.pack(side=tk.TOP, fill=tk.X, before=self.view_label)
         else:
@@ -1364,6 +1364,14 @@ class CncQuotesApp:
         else:
             self.export_list_button.pack_forget()
             self.action_frame.pack_forget()
+        if self.current_view in ("quotes", "orders"):
+            self.search_frame.pack(
+                side=tk.TOP,
+                fill=tk.X,
+                padx=10,
+                pady=(0, 4),
+                before=self.view_label,
+            )
         if self.current_view != "quotes":
             self.copy_quote_button.pack_forget()
             self.paste_quote_button.pack_forget()
