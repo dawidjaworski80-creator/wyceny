@@ -9,6 +9,7 @@ import math
 import os
 import re
 import shutil
+import sqlite3
 import tempfile
 import time
 
@@ -181,7 +182,9 @@ class GridTreeview(ttk.Treeview):
 
     def insert(self, parent, index, iid=None, **kwargs):
         row_number = len(self.get_children(parent))
-        row_tag = "grid_even" if row_number % 2 == 0 else "grid_odd"
+        row_tag = kwargs.pop("row_tag", None) or (
+            "grid_even" if row_number % 2 == 0 else "grid_odd"
+        )
         existing_tags = kwargs.get("tags", ())
         if isinstance(existing_tags, str):
             existing_tags = (existing_tags,)
@@ -919,13 +922,27 @@ class CncQuotesApp:
         tree_frame = tk.Frame(self.root)
         tree_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
         self.tree = GridTreeview(tree_frame, columns=columns, show="tree headings")
+        self.tree.tag_configure("invoiced_order", background="#DCFCE7")
         self.sort_column = None
         self.sort_reverse = False
         tree_y_scroll = ttk.Scrollbar(tree_frame, orient=tk.VERTICAL, command=self.tree.yview)
-        self.tree.configure(yscrollcommand=tree_y_scroll.set)
+        self._invoice_status_labels = {}
+        self._invoice_status_after_id = None
+
+        def update_scrollbar(first, last):
+            tree_y_scroll.set(first, last)
+            self.schedule_invoice_status_highlights()
+
+        self.tree.configure(
+            yscrollcommand=update_scrollbar,
+            xscrollcommand=lambda first, last: self.schedule_invoice_status_highlights(),
+        )
         tree_y_scroll.pack(side=tk.RIGHT, fill=tk.Y)
         self._autosize_after_id = None
         self.tree.bind("<Configure>", lambda event: self.schedule_autosize_columns(), add="+")
+        self.tree.bind("<Configure>", lambda event: self.schedule_invoice_status_highlights(), add="+")
+        self.tree.bind("<B1-Motion>", lambda event: self.schedule_invoice_status_highlights(), add="+")
+        self.tree.bind("<ButtonRelease-1>", lambda event: self.schedule_invoice_status_highlights(), add="+")
         self.tree.heading("#0", text="Line")
         self.tree.column("#0", width=55, anchor=tk.CENTER, stretch=False)
         headings = {
@@ -962,6 +979,11 @@ class CncQuotesApp:
         self.tree.bind(
             "<<TreeviewSelect>>",
             lambda event: self.update_schedule_button(),
+        )
+        self.tree.bind(
+            "<<TreeviewSelect>>",
+            lambda event: self.schedule_invoice_status_highlights(),
+            add="+",
         )
         self.tree.bind("<Button-1>", self.handle_job_card_click, add="+")
         self.tree.bind("<Motion>", self.update_tree_cursor)
@@ -1304,6 +1326,13 @@ class CncQuotesApp:
                 tk.END,
                 iid=f"record_{id(q)}",
                 text=str(line_number),
+                row_tag=(
+                    "invoiced_order"
+                    if self.current_view == "orders"
+                    and q.get("status") == "order"
+                    and q.get("order_status") == "Invoiced"
+                    else None
+                ),
                 values=(
                     q["number"],
                     customer_name,
@@ -1322,7 +1351,95 @@ class CncQuotesApp:
             )
 
         self.schedule_autosize_columns()
+        self.schedule_invoice_status_highlights()
         self.update_view_controls()
+
+    def schedule_invoice_status_highlights(self):
+        if self._invoice_status_after_id is None:
+            self._invoice_status_after_id = self.tree.after_idle(
+                self.update_invoice_status_highlights
+            )
+
+    def update_invoice_status_highlights(self):
+        self._invoice_status_after_id = None
+        visible = set()
+        if self.current_view == "orders":
+            selected = set(self.tree.selection())
+            for row in self.tree.get_children():
+                if self.tree.set(row, "order_status") != "Invoiced":
+                    continue
+                box = self.tree.bbox(row, "order_status")
+                if not box:
+                    continue
+                visible.add(row)
+                label = self._invoice_status_labels.get(row)
+                if label is None:
+                    label = tk.Label(self.tree, text="Invoiced", bd=0, cursor="hand2")
+                    label.bind("<Button-1>", self.forward_invoice_status_click)
+                    label.bind("<Button-3>", self.forward_invoice_status_click)
+                    label.bind("<Double-Button-1>", lambda event: "break")
+                    self._invoice_status_labels[row] = label
+                label.configure(
+                    bg="#166534" if row in selected else "#DCFCE7",
+                    fg="#FFFFFF" if row in selected else "#166534",
+                )
+                x, y, width, height = box
+                label.place(x=x, y=y, width=width, height=height)
+        for row in set(self._invoice_status_labels) - visible:
+            self._invoice_status_labels.pop(row).destroy()
+
+    def forward_invoice_status_click(self, event):
+        x = event.x_root - self.tree.winfo_rootx()
+        y = event.y_root - self.tree.winfo_rooty()
+        if event.num == 1:
+            if event.state & 0x0001:
+                self.tree.tk.call("ttk::treeview::Select", self.tree, x, y, "extend")
+            else:
+                self.tree.tk.call("ttk::treeview::Press", self.tree, x, y)
+            if not event.state & 0x0005:
+                row_id = self.tree.identify_row(y)
+                self.open_invoice_for_row(row_id)
+            return "break"
+        self.tree.event_generate(
+            f"<Button-{event.num}>",
+            x=x,
+            y=y,
+            rootx=event.x_root,
+            rooty=event.y_root,
+        )
+        return "break"
+
+    def open_invoice_for_row(self, row_id):
+        order = next(
+            (record for record in self.quotes if row_id == f"record_{id(record)}"),
+            None,
+        )
+        if not order or order.get("status") != "order":
+            messagebox.showerror("Invoice Error", "The order could not be found.", parent=self.root)
+            return
+        path = str(order.get("invoice_path") or "").strip()
+        if not path:
+            messagebox.showerror(
+                "Invoice Error",
+                "No invoice file path is saved for this order.",
+                parent=self.root,
+            )
+            return
+        if not os.path.isfile(path):
+            messagebox.showerror(
+                "Invoice Error",
+                f"The invoice file was not found:\n{path}",
+                parent=self.root,
+            )
+            return
+        try:
+            os.startfile(path)
+        except OSError as exc:
+            messagebox.showerror(
+                "Open PDF Error",
+                f"The invoice could not be opened:\n{path}\n\n{exc}",
+                parent=self.root,
+            )
 
     def sort_main_list(self, column):
         if self.sort_column == column:
@@ -1543,6 +1660,7 @@ class CncQuotesApp:
 
         for column in columns:
             tree.column(column, width=int(widths[column]), stretch=False)
+        self.schedule_invoice_status_highlights()
 
     def update_tree_cursor(self, event):
         action_column = len(self.tree["displaycolumns"])
@@ -2510,7 +2628,7 @@ class CncQuotesApp:
     def open_settings_window(self):
         win = tk.Toplevel(self.root)
         win.title("Settings")
-        win.geometry("560x620")
+        win.geometry("560x660")
         win.resizable(False, False)
         win.grab_set()
         win.columnconfigure(0, weight=1)
@@ -2520,6 +2638,7 @@ class CncQuotesApp:
             ("Starting_Quote_No", "Starting Quote No.:", int),
             ("Starting_Order_No", "Orders Start No.:", int),
             ("Starting_Delivery_Note_No", "Starting Delivery Note No.:", int),
+            ("Starting_Invoice_No", "Starting Invoice No.:", int),
         )
 
         general_frame = tk.LabelFrame(
@@ -2838,7 +2957,7 @@ class CncQuotesApp:
     def open_excel_templates_window(self, parent):
         win = tk.Toplevel(parent)
         win.title("Excel Templates")
-        win.geometry("760x340")
+        win.geometry("760x390")
         win.transient(parent)
         win.grab_set()
 
@@ -2847,6 +2966,7 @@ class CncQuotesApp:
             ("Delivery Note", "delivery_note"),
             ("Job Card", "job_card"),
             ("Order Acknowledgement", "order_acknowledgment"),
+            ("Invoice", "invoice"),
         )
         current_templates = self.settings.get("Excel_Templates", {})
         if not isinstance(current_templates, dict):
@@ -2894,13 +3014,13 @@ class CncQuotesApp:
             win,
             text=(
                 "Required table row markers: {{items_table}} for quotes, delivery notes and "
-                "order acknowledgements; "
+                "order acknowledgements and invoices; "
                 "{{operations_table}} for job cards. Full placeholder list: README.md."
             ),
             justify=tk.LEFT,
             wraplength=700,
             fg="#475569",
-        ).grid(row=4, column=0, columnspan=3, padx=14, pady=(4, 8), sticky="w")
+        ).grid(row=6, column=0, columnspan=3, padx=14, pady=(4, 8), sticky="w")
         win.columnconfigure(1, weight=1)
 
         def save_templates():
@@ -2947,7 +3067,7 @@ class CncQuotesApp:
             bg="#2563EB",
             fg="white",
             padx=18,
-        ).grid(row=5, column=0, columnspan=3, pady=(5, 12))
+        ).grid(row=7, column=0, columnspan=3, pady=(5, 12))
 
     def open_simple_pdf_layout_editor(self, parent):
         layouts = get_layouts(self.settings)
@@ -4799,7 +4919,7 @@ class CncQuotesApp:
     def open_links_settings_window(self, parent):
         win = tk.Toplevel(parent)
         win.title("Links")
-        win.geometry("720x510")
+        win.geometry("720x570")
         win.transient(parent)
         win.grab_set()
 
@@ -4853,6 +4973,7 @@ class CncQuotesApp:
             ("Quotes_Folder", "Quotes Folder:", "quotes"),
             ("Delivery_Notes_Folder", "Delivery Notes Folder:", "delivery notes"),
             ("Acknowledgments_Folder", "Acknowledgments Folder:", "acknowledgments"),
+            ("Invoices_Folder", "Invoices Folder:", "invoices"),
             ("Data_Folder", "Database (.json) Folder:", "database"),
         )
         folder_vars = {}
@@ -4884,15 +5005,15 @@ class CncQuotesApp:
                 "folder uses the application folder."
             ),
             fg="#475569",
-        ).grid(row=7, column=1, sticky="w", padx=5)
+        ).grid(row=8, column=1, sticky="w", padx=5)
         schedule_database = tk.StringVar(
             value=self.settings.get("Schedule_Database_Path", "")
         )
         tk.Label(win, text="Schedule Database (.json):").grid(
-            row=8, column=0, padx=12, pady=8, sticky="e"
+            row=9, column=0, padx=12, pady=8, sticky="e"
         )
         schedule_entry = tk.Entry(win, textvariable=schedule_database, width=48)
-        schedule_entry.grid(row=8, column=1, padx=5, pady=8, sticky="ew")
+        schedule_entry.grid(row=9, column=1, padx=5, pady=8, sticky="ew")
 
         def browse_schedule_database():
             selected_path = filedialog.askopenfilename(
@@ -4904,13 +5025,13 @@ class CncQuotesApp:
                 schedule_database.set(selected_path)
 
         tk.Button(win, text="Browse...", command=browse_schedule_database).grid(
-            row=8, column=2, padx=5, pady=8
+            row=9, column=2, padx=5, pady=8
         )
         tk.Label(
             win,
             text="Select the Schedule database, not config.json. Empty = automatic search.",
             fg="#475569",
-        ).grid(row=9, column=1, sticky="w", padx=5)
+        ).grid(row=10, column=1, sticky="w", padx=5)
         self.bind_enter_to_next(
             logo_entry, pdf_directory_entry, *folder_entries, schedule_entry
         )
@@ -5021,7 +5142,7 @@ class CncQuotesApp:
             win.destroy()
 
         tk.Button(win, text="Save", command=save_links, bg="#2196F3", fg="white").grid(
-            row=10, column=0, columnspan=3, pady=18
+            row=11, column=0, columnspan=3, pady=18
         )
 
     def open_rates_settings_window(self, parent):
@@ -5037,16 +5158,19 @@ class CncQuotesApp:
             "Starting_Quote_No",
             "Starting_Order_No",
             "Starting_Delivery_Note_No",
+            "Starting_Invoice_No",
             "Software_End_Date",
             "Logo_Path",
             "Pdf_Output_Directory",
             "Quotes_Folder",
             "Delivery_Notes_Folder",
             "Acknowledgments_Folder",
+            "Invoices_Folder",
             "Data_Folder",
             "Schedule_Database_Path",
             "Last_Quote_No",
             "Last_Order_No",
+            "Last_Invoice_No",
             "Company_Name",
             "Company_Address",
             "Company_Postcode",
@@ -5425,16 +5549,19 @@ class CncQuotesApp:
             "Starting_Quote_No",
             "Starting_Order_No",
             "Starting_Delivery_Note_No",
+            "Starting_Invoice_No",
             "Software_End_Date",
             "Logo_Path",
             "Pdf_Output_Directory",
             "Quotes_Folder",
             "Delivery_Notes_Folder",
             "Acknowledgments_Folder",
+            "Invoices_Folder",
             "Data_Folder",
             "Schedule_Database_Path",
             "Last_Quote_No",
             "Last_Order_No",
+            "Last_Invoice_No",
             "Company_Name",
             "Company_Address",
             "Company_Postcode",
@@ -6157,14 +6284,14 @@ class CncQuotesApp:
                 planned_hours = self.get_planned_operation_hours(item)
                 if actual_hours is None:
                     text = (
-                        f"Planned: {planned_hours:.2f} h â€” enter actual time"
+                        f"Planned: {planned_hours:.2f} h /Enter actual time"
                         if planned_hours > 0
                         else "No planned operation time"
                     )
                     work_time_result.config(text=text, fg="#475569")
                 elif planned_hours <= 0:
                     work_time_result.config(
-                        text=f"Actual: {float(actual_hours):.2f} h â€” no planned time",
+                        text=f"Actual: {float(actual_hours):.2f} h ” No planned time",
                         fg="#475569",
                     )
                 elif float(actual_hours) > planned_hours:
@@ -6886,6 +7013,7 @@ class CncQuotesApp:
                 "items": temp_items,
             }
 
+            invoice_path = None
             if quote_data is None:
                 new_data["status"] = "quote"
                 new_data["created_by"] = self.current_user
@@ -6907,14 +7035,54 @@ class CncQuotesApp:
                         or quote_data.get("order_status") == "Generated"
                     )
                     new_data["customer_po_number"] = customer_po_entry.get().strip()
+                    if (
+                        selected_status == "Invoiced"
+                        and quote_data.get("order_status") != "Invoiced"
+                        and not quote_data.get("invoice_number")
+                    ):
+                        try:
+                            invoice_order = {**quote_data, **new_data}
+                            invoice_path = self.create_invoice(invoice_order)
+                            new_data["invoice_number"] = invoice_order["invoice_number"]
+                            new_data["invoice_path"] = invoice_path
+                        except (RuntimeError, OSError, sqlite3.Error) as exc:
+                            messagebox.showerror("Invoice Error", str(exc), parent=window)
+                            return False
                 quote_data.update(new_data)
                 quote_data.pop("drawing_number", None)
                 quote_data.pop("revision", None)
                 if "operations" in quote_data:
                     del quote_data["operations"]
 
-            self.save_data()
+            try:
+                self.save_data()
+            except (OSError, sqlite3.Error) as exc:
+                if invoice_path:
+                    messagebox.showerror(
+                        "Save failed",
+                        f"The invoice was created at:\n{invoice_path}\n\n"
+                        f"The order could not be fully saved: {exc}\n"
+                        "Check the order before trying again.",
+                        parent=window,
+                    )
+                    return False
+                raise
             self.refresh_list()
+            if invoice_path:
+                messagebox.showinfo(
+                    "Invoice generated",
+                    f"Invoice saved as:\n{invoice_path}",
+                    parent=window,
+                )
+                try:
+                    os.startfile(invoice_path)
+                except OSError as exc:
+                    messagebox.showerror(
+                        "Open PDF Error",
+                        f"The invoice was saved at:\n{invoice_path}\n\n"
+                        f"It could not be opened:\n{exc}",
+                        parent=window,
+                    )
             if close_window:
                 window.destroy()
             return True
@@ -6991,6 +7159,12 @@ class CncQuotesApp:
             window.geometry(
                 f"{fit_width}x{fit_height}+{(screen_w - fit_width) // 2}+{max(0, (screen_h - fit_height) // 3)}"
             )
+
+    def create_invoice(self, order):
+        order["invoice_number"] = NumberingService(
+            self.settings, self.quotes, self.save_settings
+        ).reserve_invoice_number()
+        return PdfService.generate_invoice(order, self.settings)
 
     def save_and_generate_quote_pdf(self, save_callback, quote_data, parent):
         if self.software_is_expired():
@@ -7665,6 +7839,8 @@ class CncQuotesApp:
         quote.pop("order_date", None)
         quote.pop("sent_to_machineshop_schedule", None)
         quote.pop("customer_po_number", None)
+        quote.pop("invoice_number", None)
+        quote.pop("invoice_path", None)
         quote.pop("job_card_generated", None)
         quote.pop("job_card_generated_date", None)
         quote.pop("actual_work_hours", None)
